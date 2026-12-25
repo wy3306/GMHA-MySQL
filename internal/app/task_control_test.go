@@ -307,3 +307,46 @@ func TestTaskControlRetryResumesFailedMySQLInstallFromFailedStep(t *testing.T) {
 		t.Fatalf("resume audit event missing: %+v", result.Task.Events)
 	}
 }
+
+func TestTaskCenterSearchCountsAndCleanup(t *testing.T) {
+	svc, repo := newTaskControlTestService(t)
+	svc.machines = vipScopeMachineRepo{items: []machinedomain.Machine{{ID: "db-a", Name: "East-01", Cluster: "Payments", IP: "10.1.1.45"}}}
+	now := time.Now().UTC()
+	items := []taskdomain.Task{
+		{ID: "task-a", MachineID: "db-a", Type: taskdomain.TypeExec, Status: taskdomain.StatusFailed, SpecJSON: []byte(`{"display_name":"测试_1%","command":"private-sentinel"}`), FinishedAt: &now},
+		{ID: "task-b", MachineID: "db-b", Type: taskdomain.TypeExec, Status: taskdomain.StatusPending, CurrentStep: "等待派发"},
+		{ID: "task-c", Type: taskdomain.TypeExec, Status: taskdomain.StatusSent},
+		{ID: "task-d", Type: taskdomain.TypeExec, Status: taskdomain.StatusRunning},
+		{ID: "hidden", Type: taskdomain.TypeExec, Visibility: taskdomain.VisibilityInternal, Status: taskdomain.StatusRunning},
+		{ID: "nested", ParentTaskID: "task-a", Type: taskdomain.TypeExec, Visibility: taskdomain.VisibilityInternal, Status: taskdomain.StatusRunning, AgentID: "agent-01", StartedAt: &now},
+	}
+	items[0].Type = taskdomain.TypeArchitecture
+	for _, item := range items {
+		item.CreatedAt = now
+		if err := repo.CreateTask(t.Context(), item, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats, e := svc.TaskStats(t.Context())
+	if e != nil || stats["all"] != 4 || stats["running"] != 3 || stats["executing"] != 2 || stats["pending"] != 1 || stats["failed"] != 1 {
+		t.Fatalf("%v %v", stats, e)
+	}
+	for _, keyword := range []string{"East-01", "10.1.1.45", "payments", "测试", "_", "%"} {
+		page, e := svc.ListTaskPage(t.Context(), TaskListQuery{Keyword: keyword})
+		if e != nil || len(page.Items) != 1 || page.Total != 1 || page.Items[0].MachineName != "East-01" {
+			t.Fatalf("keyword %s: %+v %v", keyword, page, e)
+		}
+	}
+	page, e := svc.ListTaskPage(t.Context(), TaskListQuery{Keyword: "private-sentinel"})
+	if e != nil || page.Total != 0 {
+		t.Fatal("search matched a private command")
+	}
+	if e := svc.DeleteTask(t.Context(), "task-a"); e == nil {
+		t.Fatal("removed an active child")
+	}
+	for _, id := range []string{"task-a", "nested"} {
+		if _, ok, err := repo.GetTask(t.Context(), id); err != nil || !ok {
+			t.Fatal(id, err)
+		}
+	}
+}

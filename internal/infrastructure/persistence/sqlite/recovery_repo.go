@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -11,7 +12,8 @@ import (
 
 // RecoveryRepository 是自动恢复实体的 SQLite 仓储实现。
 type RecoveryRepository struct {
-	db *DB
+	db          *DB
+	trackManual bool
 }
 
 func NewRecoveryRepository(db *DB) *RecoveryRepository {
@@ -84,7 +86,12 @@ func (r *RecoveryRepository) CreateTask(ctx context.Context, task recoverydomain
 		task.CreatedAt = now
 	}
 	task.UpdatedAt = now
-	_, err := r.db.ExecContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return recoverydomain.Task{}, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		insert into recovery_tasks (
 			id, agent_id, machine_id, machine_ip, status, trigger_type, action, reason, attempt, max_attempts,
 			heartbeat_deadline, last_error, last_ssh_output, suppressed_until, created_at, updated_at
@@ -93,18 +100,43 @@ func (r *RecoveryRepository) CreateTask(ctx context.Context, task recoverydomain
 	if err != nil {
 		return recoverydomain.Task{}, err
 	}
-	return task, nil
+	if r.trackManual && task.Trigger == recoverydomain.TriggerManual {
+		spec, _ := json.Marshal(map[string]string{"operation": "agents/recover", "display_name": "恢复 Agent", "target": task.MachineIP, "method": "POST", "path": "/api/v1/agents/recover"})
+		at := formatDatabaseTime(task.CreatedAt)
+		if _, err = tx.ExecContext(ctx, `insert into tasks(id,type,machine_id,agent_id,status,progress_percent,current_step,spec_json,created_at,started_at)
+ values(?,'platform_operation',?,'','running',5,'确认 Agent 心跳',?,?,?)`, task.ID, task.MachineID, string(spec), at, at); err != nil {
+			return task, err
+		}
+		if _, err = tx.ExecContext(ctx, `insert into task_steps(id,task_id,step_no,step_name,status,message,started_at)
+ values(?,?,1,'恢复 Agent 并验证心跳','running','等待确认 Agent 状态',?)`, task.ID+"-recover", task.ID, at); err != nil {
+			return task, err
+		}
+	}
+	return task, tx.Commit()
 }
 
 func (r *RecoveryRepository) UpdateTask(ctx context.Context, task recoverydomain.Task) error {
 	task.UpdatedAt = time.Now().UTC()
-	_, err := r.db.ExecContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		update recovery_tasks
 		set status = ?, trigger_type = ?, action = ?, reason = ?, attempt = ?, max_attempts = ?,
 			heartbeat_deadline = ?, last_error = ?, last_ssh_output = ?, suppressed_until = ?, updated_at = ?
 		where id = ?
 	`, string(task.Status), string(task.Trigger), string(task.Action), task.Reason, task.Attempt, task.MaxAttempts, formatNullableTime(task.HeartbeatDeadline), task.LastError, task.LastSSHOutput, formatNullableTime(task.SuppressedUntil), formatDatabaseTime(task.UpdatedAt), task.ID)
-	return err
+	if err != nil {
+		return err
+	}
+	if r.trackManual && task.Trigger == recoverydomain.TriggerManual {
+		if err = syncRecoveryTask(ctx, tx, task); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (r *RecoveryRepository) ListRecent(ctx context.Context, limit int) ([]recoverydomain.Task, error) {
@@ -272,4 +304,71 @@ func scanRecoveryTask(scanner recoveryScanner) (recoverydomain.Task, error) {
 	item.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 	item.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
 	return item, nil
+}
+
+// TrackManualTasks is called after both repositories migrate. Recovery workers
+// cannot survive a Manager restart, so close any interrupted task projections.
+func (r *RecoveryRepository) TrackManualTasks() error {
+	ctx := context.Background()
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `select t.id from tasks t join recovery_tasks r on t.id=r.id where t.status='running' and r.status='failed' and r.trigger_type='manual'`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := syncRecoveryTask(ctx, tx, recoverydomain.Task{ID: id, Status: recoverydomain.StatusFailed, LastError: "Manager 重启，恢复任务中断", UpdatedAt: time.Now().UTC()}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	r.trackManual = true
+	return nil
+}
+
+// Persist task-center progress in the recovery transaction without copying SSH logs.
+func syncRecoveryTask(ctx context.Context, tx *Tx, t recoverydomain.Task) error {
+	status, progress, label, kind := "running", 10, "确认心跳", "info"
+	var end any
+	at := formatDatabaseTime(t.UpdatedAt)
+	switch t.Status {
+	case recoverydomain.StatusExecuting:
+		progress, label = 40, "SSH 校验回连地址并拉起服务"
+	case recoverydomain.StatusWaitingHeartbeat:
+		progress, label = 80, "等待新心跳与任务通道"
+	case recoverydomain.StatusSucceeded:
+		status, progress, label, end = "success", 100, "已验证新心跳与任务通道", at
+	case recoverydomain.StatusFailed, recoverydomain.StatusSuppressed:
+		status, progress, label, end, kind = "failed", 100, "Agent 恢复未完成", at, "error"
+	}
+	msg := label
+	if t.LastError != "" {
+		msg = t.LastError
+	}
+	if _, err := tx.ExecContext(ctx, `update tasks set status=?,progress_percent=?,current_step=?,finished_at=? where id=?`, status, progress, label, end, t.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `update task_steps set status=?,message=?,finished_at=? where id=?`, status, msg, end, t.ID+"-recover"); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `insert into task_events(id,task_id,step_id,event_type,content,created_at) values(?,?,?,?,?,?) on conflict(id) do nothing`, t.ID+"-"+string(t.Status), t.ID, t.ID+"-recover", kind, msg, at)
+	return err
 }

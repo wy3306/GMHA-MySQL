@@ -100,7 +100,8 @@ type packageMetadata struct {
 }
 
 type packageIndex struct {
-	Items map[string]packageMetadata `json:"items"`
+	AgentDefaults map[string]AgentInstallDefault `json:"agent_defaults,omitempty"`
+	Items         map[string]packageMetadata     `json:"items"`
 }
 
 type packageStoreConfig struct {
@@ -885,13 +886,20 @@ func (s *PackageService) Delete(category, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index, err := loadPackageIndex(s.storagePath)
 	if err != nil {
+		return err
+	}
+	if category == "gmha-agent" {
+		for _, pin := range index.AgentDefaults {
+			if pin.Name == filepath.Base(path) {
+				return errors.New("该安装包为新机器默认包，请先解除固定或更换默认包")
+			}
+		}
+	}
+	if err := os.Remove(path); err != nil {
 		return err
 	}
 	delete(index.Items, packageIndexKey(category, filepath.Base(path)))
@@ -917,6 +925,11 @@ func (s *PackageService) Verify(category, name string) (PackageItem, error) {
 	if err == nil {
 		key := packageIndexKey(category, filepath.Base(path))
 		metadata := index.Items[key]
+		// Verification must never replace the trusted digest with modified bytes.
+		if (category == "gmha-manager" || category == "gmha-agent") && metadata.SHA256 != "" && !strings.EqualFold(metadata.SHA256, checksum) {
+			s.mu.Unlock()
+			return PackageItem{}, errors.New("制品与入库时的 SHA-256 不符")
+		}
 		metadata.SHA256 = checksum
 		if metadata.Version == "" {
 			metadata.Version = detectPackageVersion(name)

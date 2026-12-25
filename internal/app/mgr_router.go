@@ -736,6 +736,9 @@ func mgrConfigCommand(
 	} else {
 		settings = append(settings, "log_replica_updates=ON")
 	}
+	if n := mgrVersionNumber(version); n >= 8_000_017 && n < 8_004_000 {
+		settings = append(settings, "binlog_transaction_dependency_tracking=WRITESET")
+	}
 	if number := mgrVersionNumber(version); number >= 8_000_017 && number < 8_000_021 {
 		settings = append(settings, "transaction_write_set_extraction=XXHASH64")
 	}

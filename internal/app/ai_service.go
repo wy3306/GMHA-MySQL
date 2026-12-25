@@ -732,6 +732,15 @@ func (s *AIService) Overview(ctx context.Context) (AIOverview, error) {
 	if state.Runs == nil {
 		state.Runs = []aidomain.AnalysisRun{}
 	}
+	for i := range state.Providers {
+		provider := &state.Providers[i]
+		if provider.Secret != "" {
+			if _, err := s.decrypt(provider.Secret); err != nil {
+				provider.LastStatus = "failed"
+				provider.LastError = "当前 Manager 无法解密已保存凭据，请恢复原状态目录的加密密钥或重新填写 API Key"
+			}
+		}
+	}
 	redactAIState(&state)
 	stats := map[string]int{"providers": len(state.Providers), "pending_approvals": 0, "successful_runs": 0, "failed_runs": 0, "active_workflows": 0}
 	for _, workflow := range state.Workflows {
@@ -933,6 +942,7 @@ func (s *AIService) SaveProvider(ctx context.Context, input aidomain.Provider) (
 	defer s.mu.Unlock()
 	// Never accept an already-encrypted value from the API boundary.
 	input.Secret = ""
+	input.LastStatus, input.LastError, input.LastTestedAt = "", "", nil
 	input.Name = strings.TrimSpace(input.Name)
 	input.Type = strings.ToLower(strings.TrimSpace(input.Type))
 	input.BaseURL = strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
@@ -962,9 +972,10 @@ func (s *AIService) SaveProvider(ctx context.Context, input aidomain.Provider) (
 	if index >= 0 {
 		input.CreatedAt = state.Providers[index].CreatedAt
 		input.Secret = state.Providers[index].Secret
-		input.LastStatus = state.Providers[index].LastStatus
-		input.LastError = state.Providers[index].LastError
-		input.LastTestedAt = state.Providers[index].LastTestedAt
+		previous := state.Providers[index]
+		if previous.Type == input.Type && previous.BaseURL == input.BaseURL && previous.Model == input.Model && (input.APIKey == "" || input.APIKey == maskedAIKey) {
+			input.LastStatus, input.LastError, input.LastTestedAt = previous.LastStatus, previous.LastError, previous.LastTestedAt
+		}
 	}
 	if input.APIKey != "" && input.APIKey != maskedAIKey {
 		input.Secret, err = s.encrypt(input.APIKey)
@@ -1153,7 +1164,7 @@ func (s *AIService) Chat(ctx context.Context, sessionID, providerID, prompt stri
 		reconciledMemory := reconcileAISessionMemoryIntent(*memory, conversationState)
 		memory = &reconciledMemory
 	}
-	system := s.systemPrompt(opsContext, false)
+	system := s.systemPrompt(aiPromptSnapshot(ctx, opsContext), false)
 	if memory != nil && memory.Enabled {
 		system = appendAISessionMemoryContext(system, *memory)
 	}
@@ -1164,7 +1175,7 @@ func (s *AIService) Chat(ctx context.Context, sessionID, providerID, prompt stri
 	history := contextWindow.Messages
 	modelMessages := buildAIChatMessages(system, history, prompt)
 	contextWindow.Stats.EstimatedInputTokens = estimateAIModelMessagesTokens(modelMessages)
-	output, err := s.callModel(ctx, provider, modelMessages)
+	output, investigation, err := s.investigate(ctx, provider, modelMessages, opsContext)
 	if err != nil {
 		s.recordProviderTest(context.Background(), provider.ID, err)
 		return AIChatResult{}, err
@@ -1242,6 +1253,7 @@ func (s *AIService) Chat(ctx context.Context, sessionID, providerID, prompt stri
 			break
 		}
 	}
+	assistantMessage.Investigation = investigation
 	assistantMessage.Content = answer
 	if len(plans) > 0 {
 		assistantMessage.PlanID = plans[0].ID
@@ -1990,10 +2002,11 @@ func (s *AIService) AnalyzeNow(ctx context.Context, trigger, providerID string) 
 	run := aidomain.AnalysisRun{ID: newAIID("run"), Trigger: trigger, ProviderID: provider.ID, Status: "running", StartedAt: time.Now().UTC()}
 	opsContext, err := s.buildOperationsContext(ctx)
 	if err == nil {
-		output, callErr := s.callModel(ctx, provider, []map[string]string{
-			{"role": "system", "content": s.systemPrompt(opsContext, true)},
+		output, investigation, callErr := s.investigate(ctx, provider, []map[string]string{
+			{"role": "system", "content": s.systemPrompt(aiPromptSnapshot(ctx, opsContext), true)},
 			{"role": "user", "content": "分析当前监控与活动告警，给出结论；只有存在明确证据时才生成修复计划。"},
-		})
+		}, opsContext)
+		run.Investigation = investigation
 		err = callErr
 		if callErr == nil {
 			run.Summary = firstNonEmptyAI(output.Summary, output.Answer, "分析完成")
@@ -6123,22 +6136,59 @@ func (s *AIService) getProvider(ctx context.Context, id string) (aidomain.Provid
 	return aidomain.Provider{}, aidomain.ErrNotFound
 }
 
-func (s *AIService) callModel(ctx context.Context, provider aidomain.Provider, messages []map[string]string) (aiModelOutput, error) {
+func (s *AIService) requestProvider(ctx context.Context, provider aidomain.Provider, payload map[string]any) ([]byte, error) {
 	apiKey := ""
 	var err error
 	if provider.Secret != "" {
 		apiKey, err = s.decrypt(provider.Secret)
 		if err != nil {
-			return aiModelOutput{}, err
+			return nil, err
 		}
 	}
 	var endpoint string
-	var payload any
+
 	headers := map[string]string{"Content-Type": "application/json"}
 	if provider.Type == "anthropic" {
 		endpoint = provider.BaseURL + "/messages"
 		headers["x-api-key"] = apiKey
 		headers["anthropic-version"] = "2023-06-01"
+	} else {
+		endpoint = provider.BaseURL + "/chat/completions"
+		if apiKey != "" {
+			headers["Authorization"] = "Bearer " + apiKey
+		}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("模型连接失败：%w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if payload["tools"] != nil && unsupportedToolResponse(resp.StatusCode, raw) {
+			return nil, errAIUnsupportedTools
+		}
+		return nil, fmt.Errorf("模型返回 HTTP %d：%s", resp.StatusCode, compactText(redactAISensitiveText(string(raw)), 300))
+	}
+	return raw, nil
+}
+func (s *AIService) callModel(ctx context.Context, provider aidomain.Provider, messages []map[string]string) (aiModelOutput, error) {
+	payload := map[string]any{"model": provider.Model, "temperature": 0.1, "messages": messages}
+	if provider.Type == "anthropic" {
 		system := ""
 		anthropicMessages := make([]map[string]string, 0, len(messages))
 		for _, message := range messages {
@@ -6149,43 +6199,24 @@ func (s *AIService) callModel(ctx context.Context, provider aidomain.Provider, m
 			anthropicMessages = append(anthropicMessages, message)
 		}
 		payload = map[string]any{"model": provider.Model, "max_tokens": 4096, "temperature": 0.1, "system": system, "messages": anthropicMessages}
-	} else {
-		endpoint = provider.BaseURL + "/chat/completions"
-		if apiKey != "" {
-			headers["Authorization"] = "Bearer " + apiKey
-		}
-		payload = map[string]any{"model": provider.Model, "temperature": 0.1, "messages": messages}
 	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	raw, err := s.requestProvider(ctx, provider, payload)
 	if err != nil {
 		return aiModelOutput{}, err
-	}
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return aiModelOutput{}, fmt.Errorf("模型连接失败：%w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return aiModelOutput{}, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return aiModelOutput{}, fmt.Errorf("模型返回 HTTP %d：%s", resp.StatusCode, compactText(string(raw), 300))
 	}
 	content, err := extractAIContent(provider.Type, raw)
 	if err != nil {
 		return aiModelOutput{}, err
 	}
+	return parseAIOutput(content), nil
+}
+func parseAIOutput(content string) aiModelOutput {
 	var output aiModelOutput
 	jsonText := extractJSONObject(content)
 	if jsonText != "" && json.Unmarshal([]byte(jsonText), &output) == nil {
-		return output, nil
+		return output
 	}
-	return aiModelOutput{Answer: strings.TrimSpace(content)}, nil
+	return aiModelOutput{Answer: strings.TrimSpace(content)}
 }
 
 func extractAIContent(providerType string, raw []byte) (string, error) {
@@ -6273,7 +6304,7 @@ func (s *AIService) buildOperationsContext(ctx context.Context) (map[string]any,
 		}
 		machineRows = append(machineRows, map[string]any{
 			"id": item.ID, "name": item.Name, "ip": item.IP, "cluster": item.Cluster,
-			"status": item.Status, "last_error": compactText(item.LastError, 240),
+			"status": item.Status, "last_error": compactText(redactAISensitiveText(item.LastError), 240),
 			"agent_management_ready": agentReady, "agent_management_reason": agentReason,
 			"secure_mysql_management_ready": mysqlReady, "secure_mysql_management_reason": mysqlReason,
 			"network_interfaces": networkInterfaces,
@@ -6419,7 +6450,7 @@ func (s *AIService) mysqlArchitectureFacts(ctx context.Context, endpoint string)
 				"io_running":  aiContextString(status["io_running"]),
 				"sql_running": aiContextString(status["sql_running"]),
 				"lag_seconds": aiContextString(status["lag_seconds"]),
-				"last_error":  aiContextString(status["last_error"]),
+				"last_error":  compactText(redactAISensitiveText(aiContextString(status["last_error"])), 320),
 			}
 		case "mysql_group_replication_status":
 			status := aiContextMap(metric.Value)
@@ -6683,6 +6714,7 @@ func (s *AIService) analyzePlanFailure(planID string, detail TaskDetail) {
 	}
 	failureSummary := firstNonEmptyAI(taskFailureSummary(detail), failed.Error, "任务执行异常，未返回可用错误信息")
 	answer := "任务已停止。平台未能调用默认大模型生成恢复方案，请根据任务错误和当前架构人工处理。异常摘要：" + failureSummary
+	var investigation *aidomain.Investigation
 	var recoveryPlans []aidomain.Plan
 	var recoveryWorkflows []aidomain.WorkflowRun
 	provider, providerErr := s.resolveProvider(ctx, settings.DefaultProviderID)
@@ -6695,16 +6727,17 @@ func (s *AIService) analyzePlanFailure(planID string, detail TaskDetail) {
 			"failure_summary": failureSummary, "recovery_depth": failed.RecoveryDepth,
 		}
 		failureJSON, _ := json.Marshal(failureContext)
-		output, callErr := s.callModel(ctx, provider, []map[string]string{
-			{"role": "system", "content": s.systemPrompt(opsContext, false) + `
+		output, trace, callErr := s.investigate(ctx, provider, []map[string]string{
+			{"role": "system", "content": s.systemPrompt(aiPromptSnapshot(ctx, opsContext), false) + `
 当前处于执行异常处理模式：
 1. 原任务已经停止。先依据最新平台架构和任务错误分析根因、影响范围与数据一致性风险。
 2. 不得自动重复原失败动作，不得假设部分成功步骤已回滚；先提出验证和只读诊断。
 3. 恢复动作仍只能来自动作目录。低风险诊断可按平台策略自动执行；中高风险恢复必须形成新的审批计划。
 4. 恢复计划仍必须包含架构理解、预检、执行、验证和回滚五阶段。
 5. 如果无法从事实确定安全恢复路径，plans 必须为空并明确要求人工介入。`},
-			{"role": "user", "content": "分析以下任务异常并给出安全恢复方案。异常上下文：" + string(failureJSON)},
-		})
+			{"role": "user", "content": "分析以下任务异常并给出安全恢复方案。异常上下文：" + redactAISensitiveText(string(failureJSON))},
+		}, opsContext)
+		investigation = trace
 		if callErr == nil {
 			answer = firstNonEmptyAI(strings.TrimSpace(output.Answer), strings.TrimSpace(output.Summary), answer)
 			if failed.RecoveryDepth < 1 {
@@ -6773,7 +6806,7 @@ func (s *AIService) analyzePlanFailure(planID string, detail TaskDetail) {
 	}
 	message := aidomain.Message{
 		ID: newAIID("msg"), SessionID: firstNonEmptyAI(failed.SessionID, "default"),
-		Role: "assistant", Content: answer, CreatedAt: now,
+		Role: "assistant", Content: answer, CreatedAt: now, Investigation: investigation,
 	}
 	if len(recoveryPlans) > 0 {
 		message.PlanID = recoveryPlans[0].ID

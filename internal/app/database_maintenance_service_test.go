@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	sqliteinfra "gmha/internal/infrastructure/persistence/sqlite"
 )
@@ -142,5 +143,135 @@ func TestSQLiteMaintenanceFilePathHandlesURIAndMemory(t *testing.T) {
 	}
 	if got := sqliteMaintenanceFilePath(Config{DatabaseDSN: "file:memory-db?mode=memory&cache=shared"}); got != "" {
 		t.Fatalf("memory DSN resolved to %q", got)
+	}
+}
+
+func TestWALPolicyThresholdAndRestart(t *testing.T) {
+	db, path := newWALMaintenanceTestDatabase(t)
+	ctx := context.Background()
+	service := func() *DatabaseMaintenanceService {
+		return NewDatabaseMaintenanceService(db, sqliteinfra.DialectSQLite, Config{DBPath: path})
+	}
+	s := service()
+	before, err := s.WALStatus(ctx)
+	if err != nil || before.LimitBytes != 256<<20 {
+		t.Fatal(before, err)
+	}
+	if !errors.Is(s.SetWALLimit(ctx, 42), ErrInvalidWALLimit) {
+		t.Fatal("accepted invalid threshold")
+	}
+	for _, limit := range []int64{-1, 16 << 20, 0} {
+		if err := s.SetWALLimit(ctx, limit); err != nil {
+			t.Fatal(err)
+		}
+		s = service()
+		status, err := s.WALStatus(ctx)
+		if err != nil || status.LimitBytes != limit {
+			t.Fatal(status, err)
+		}
+		s.checkWAL(ctx)
+		after, err := s.WALStatus(ctx)
+		if err != nil || (limit == 0) != (after.WALBytes == 0) {
+			t.Fatal(after, err)
+		}
+	}
+}
+
+func TestWALPolicyRetriesAfterReader(t *testing.T) {
+	db, path := newWALMaintenanceTestDatabase(t)
+	ctx := context.Background()
+	s := NewDatabaseMaintenanceService(db, sqliteinfra.DialectSQLite, Config{DBPath: path})
+	if err := s.SetWALLimit(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow("select count(*) from wal_test").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("insert into wal_test(payload) values('committed')"); err != nil {
+		t.Fatal(err)
+	}
+	s.checkWAL(ctx)
+	blocked, err := s.WALStatus(ctx)
+	if err != nil || !blocked.Waiting || blocked.AutoError != "" || blocked.WALBytes == 0 {
+		t.Fatal(blocked, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	s.checkWAL(ctx)
+	after, err := s.WALStatus(ctx)
+	if err != nil || after.Waiting || after.LastCleanup == nil || after.AutoError != "" || after.WALBytes != 0 {
+		t.Fatal(after, err)
+	}
+	var total int
+	if err := db.QueryRow("select count(*) from wal_test").Scan(&total); err != nil || total != count+1 {
+		t.Fatal(total, err)
+	}
+}
+
+func TestWALPolicyWaitsForSoleWriter(t *testing.T) {
+	db, path := newWALMaintenanceTestDatabase(t)
+	s := NewDatabaseMaintenanceService(db, sqliteinfra.DialectSQLite, Config{DBPath: path})
+	if err := s.initWALPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("insert into wal_test(payload) values('held')"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	for _, limit := range []int64{-1, 0} {
+		if err = s.SetWALLimit(ctx, limit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go s.RunWALMaintenance(ctx)
+	read := func() DatabaseWALStatus {
+		st, err := s.WALStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	for !read().Waiting {
+		if ctx.Err() != nil {
+			t.Fatal("never waited")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st := read(); !st.Pending || st.LimitBytes != 0 {
+		t.Fatal(st)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for read().LastCleanup == nil {
+		if ctx.Err() != nil {
+			t.Fatal("never resumed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st := read(); st.Pending || st.Waiting || st.WALBytes != 0 {
+		t.Fatal(st)
+	}
+	var n int
+	if err = db.QueryRow("select count(*) from wal_test where payload='held'").Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"gmha/internal/routehint"
 	"io"
 	"net"
 	"net/http"
@@ -200,18 +201,18 @@ func TestDefaultAlertRulesCoverEveryOperationalCategory(t *testing.T) {
 	}
 
 	catalog := map[string]bool{}
-	for _, metric := range dynamicdomain.BuildPerformanceMetricCatalog() {
+	for _, metric := range append(dynamicdomain.BuildPerformanceMetricCatalog(), TopologyAlertMetrics()...) {
 		if metric.Available {
 			catalog[metric.Name] = true
 		}
 	}
-	for _, synthetic := range []string{"agent_heartbeat_alive", "agent_overall_health", "agent_health_check_failed"} {
+	for _, synthetic := range []string{"agent_heartbeat_alive", "agent_task_channel_alive", "agent_overall_health", "agent_health_check_failed"} {
 		catalog[synthetic] = true
 	}
 
 	required := map[string][]string{
 		"host":          {"cpu_usage_percent", "mem_usage_percent", "host_filesystem_used_percent", "ntp_offset_abs_ms"},
-		"agent":         {"agent_heartbeat_alive", "agent_overall_health"},
+		"agent":         {"agent_heartbeat_alive", "agent_task_channel_alive", "agent_overall_health"},
 		"availability":  {"mysql_connectivity", "mysql_process_alive", "mysql_port_listening"},
 		"connection":    {"mysql_connection_usage_percent", "mysql_long_sleep_connections"},
 		"replication":   {"mysql_replication_lag", "mysql_replica_io_thread", "mysql_replica_sql_thread", "mysql_replication_error_count"},
@@ -943,5 +944,63 @@ func TestWebhookChannelPayloads(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("%s did not send a payload", channelType)
 		}
+	}
+}
+
+func TestWebSocketAlertWithHealthyHeartbeat(t *testing.T) {
+	repo := newAlertMemoryRepo()
+	service := NewAlertService(repo)
+	ctx := context.Background()
+	if err := service.EnsureDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tasks := NewTaskService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	hb := &HeartbeatService{tasks: tasks}
+	sample := func() {
+		p := hbdomain.HeartbeatPayload{AgentID: "agent-m", MachineID: "m", OverallHealth: hbdomain.HealthHealthy}
+		service.evaluatePayload(ctx, hb.channelMetrics(withAlertHealthMetrics(p, 1)))
+	}
+	sample()
+	sample()
+	if len(repo.events) != 0 {
+		t.Fatal("transient disconnect fired")
+	}
+	sample()
+	if len(repo.events) != 1 {
+		t.Fatalf("expected one channel alert: %v", repo.events)
+	}
+	tasks.RegisterAgentForMachineWithCapabilities("agent-m", "m", &recordingArchitectureAgent{}, nil)
+	sample()
+	for _, e := range repo.events {
+		if e.Status != "resolved" || e.Metric != "agent_task_channel_alive" {
+			t.Fatalf("expected resolved channel alert: %+v", e)
+		}
+	}
+}
+
+func TestCallbackOnlyForBoundPair(t *testing.T) {
+	key, err := routehint.LoadKey(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "192.168.31.211"
+	s := RecoveryService{routeKey: key, Routes: &AgentRoutes{targets: map[string]string{ip: "192.168.31.112:9100"}}}
+	web := &AgentRoutes{targets: map[string]string{ip: "192.168.31.170:8080"}}
+	q := routehint.Challenge()
+	if s.SignedCallback(web, ip, "m", q) != nil {
+		t.Fatal("mixed old and new address")
+	}
+	web.targets[ip] = "192.168.31.112:8080"
+	b := s.SignedCallback(web, ip, "m", q)
+	check := func(n, id string) bool {
+		_, ok := routehint.Verify(routehint.Public(key), n, id, "192.168.31.112", b)
+		return ok
+	}
+	if !check(q, "m") || check(q, "other") || check(routehint.Challenge(), "m") {
+		t.Fatal("invalid challenge binding")
+	}
+	b[0] ^= 1
+	if check(q, "m") {
+		t.Fatal("accepted tampered reply")
 	}
 }

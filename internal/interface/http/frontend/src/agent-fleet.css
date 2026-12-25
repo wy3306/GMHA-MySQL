@@ -1,0 +1,97 @@
+.content .fleet {
+  --fleet-line: #e4e9f1;
+  min-width: 0;
+  padding: 0;
+  color: #33445e;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.fleet .fleet-line { display:flex; flex-wrap:wrap; align-items:center; gap:10px 16px }
+.fleet .fleet-right { margin-left:auto }
+.fleet .fleet-head, .fleet .fleet-summary, .fleet .fleet-target, .fleet .fleet-batch {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--fleet-line);
+}
+.fleet .fleet-head h3,.fleet .fleet-dialog h3 { margin:0; font-size:17px; color:#182844 }
+.fleet .fleet-switch { display:flex; padding:3px; background:#edf1f7; border-radius:8px }
+.fleet .fleet-switch button { background:transparent; border:0; padding:7px 15px; color:#536580; font:inherit; font-weight:600; cursor:pointer; border-radius:6px }
+.fleet .fleet-switch button[aria-pressed=true] { color:#3157ce; background:white; box-shadow:0 1px 4px #1b33641c }
+.fleet .fleet-time,.fleet .fleet-summary { color:#65748c }
+.fleet .fleet-summary b { color:#243550; margin-left:4px }
+.fleet .fleet-target,.fleet .fleet-batch { background:#f3f7ff }
+.fleet .fleet-target label { display:flex; align-items:center; gap:12px; font-weight:600; min-width:0 }
+.fleet .fleet-target b,.fleet .fleet-batch b { color:#2955cf }
+.content .fleet select, .content .fleet input:not([type=checkbox]) { min-width:0; background-color:#fff; border:1px solid #d5dce7; border-radius:7px; height:35px; padding:0 10px; color:#34445a; font-size:13px }
+.fleet .fleet-target select { width:clamp(190px,25cqw,340px); text-overflow:ellipsis }
+.fleet .fleet-head select { width:auto }
+.fleet .fleet-build,.fleet .fleet-metrics { padding:14px 18px 0 }
+.content .fleet .agent-management-filter { grid-template-columns:minmax(150px,1fr) minmax(120px,14%) minmax(145px,17%) auto auto; padding:12px 18px; align-items:center; background:white; gap:10px }
+.content .fleet .text-button { font-size:13px; padding:5px 2px; white-space:nowrap }
+.content .fleet button:disabled { opacity:.46; cursor:not-allowed }
+.content .fleet .agent-table-wrap { max-height: min(58vh,720px); overflow:auto }
+.content .fleet table { width:100%; min-width:830px; border-collapse:separate; border-spacing:0; table-layout:auto }
+.content .fleet table.fleet-monitor { min-width:980px }
+.content .fleet table :is(td,th) { padding:12px 10px; width:auto; font-size:13px; text-align:left; vertical-align:middle; white-space:nowrap }
+.content .fleet table th { position:sticky; top:0; z-index:2; background:#f7f9fc; color:#596b85; font-weight:600 }
+.content .fleet table :is(td,th).agent-upgrade-check { width:46px; min-width:46px; padding:0; text-align:center }
+.content .fleet .agent-upgrade-check input { width:17px; height:17px; margin:0; vertical-align:middle; cursor:pointer; accent-color:#395fd8 }
+.content .fleet .agent-upgrade-check input:disabled { cursor:not-allowed; opacity:.6 }
+.content .fleet table :is(td,th):last-child { position:sticky; right:0; padding-right:18px; text-align:right; box-shadow:-1px 0 var(--fleet-line) }
+.content .fleet table td:last-child { background:white }
+.content .fleet table tr:hover td { background:#f8faff }
+.content .fleet table tr.selected td { background:#edf4ff }
+.content .fleet table td small { display:block; margin-top:4px; font-size:12px; color:#677890 }
+.content .fleet table .agent-actions { display:table-cell }
+.fleet .agent-actions button+button { margin-left:10px }
+.fleet .fleet-tag { display:inline-block; padding:4px 8px; font-size:12px; line-height:1.35; border-radius:5px; background:#eef2f7; color:#52657c }
+.fleet .fleet-tag.upgrade { color:#204fc6; background:#e6efff }
+.fleet .fleet-tag.downgrade,.fleet .fleet-tag.unknown { color:#95500e; background:#fff4dc }
+.fleet .fleet-dialog { width:min(430px,90vw); padding:24px; color:#273954; border:0; border-radius:14px; box-shadow:0 20px 80px #111d3b33 }
+.fleet .fleet-dialog::backdrop { background:#0d1e3d66 }
+.fleet .fleet-dialog ul { padding:12px 16px; list-style:none; background:#f4f7fc; border-radius:8px; max-height:34vh; overflow:auto; line-height:1.9 }
+.fleet .fleet-dialog small { overflow-wrap:anywhere }
+.fleet .fleet-dialog p { line-height:1.6 }
+@container (max-width:850px) {
+  .fleet .fleet-head .fleet-right { margin-left:0 }
+  .content .fleet .agent-management-filter { grid-template-columns:1fr 1fr auto auto }
+  .fleet .agent-management-filter input { grid-column:1/-1 }
+  .fleet .fleet-line { gap:8px 12px }
+  .fleet .fleet-time { display:none }
+  .fleet .fleet-summary .fleet-right { margin-left:0 }
+}
+@container (max-width:510px) {
+  .content .fleet .agent-management-filter { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .fleet .fleet-target label { width:100% }
+  .fleet .fleet-target select { flex:1 }
+  .fleet .fleet-batch .fleet-right { margin-left:0 }
+  .fleet .fleet-switch button { padding:6px 9px }
+  .content .fleet table :is(td,th):last-child { position:static }
+}
+.fleet .agent-sources {padding:0 18px}
+.fleet .agent-sources header,.fleet .agent-current-target,.fleet .agent-source-row {display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 0}
+.fleet .agent-sources header>b,.fleet .agent-policy>b,.fleet .agent-current-target>b{font-size:14px;color:#1a2e4e}
+.fleet .agent-sources header>b{margin-right:auto}
+.fleet .agent-versions{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));background:#f6f8fc;border:1px solid #e4eaf5;border-radius:10px}
+.fleet .agent-versions>div{padding:14px 16px;min-width:0;display:grid;gap:4px}
+.fleet .agent-versions b{font-size:19px;color:#1d3457;overflow-wrap:anywhere}
+.fleet .agent-sources small,.fleet .agent-current-target span{color:#65758d;font-size:12px;line-height:1.6}
+.fleet .agent-policy{padding:16px 0 10px;border-bottom:1px solid #e3eaf5}
+.fleet .agent-policy small{margin-inline-start:12px}
+.fleet .agent-source-row{padding:7px 0 0;min-height:34px}
+.fleet .agent-source-row strong{min-width:66px}
+.fleet .agent-source-row span{padding:3px 8px;border-radius:5px;background:#edf2fb;color:#465e83;font-size:12px}
+.fleet .agent-source-row span.pinned{background:#dff6ee;color:#13654c}
+.fleet .agent-source-row code{color:#5c6d88;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 190px;font-size:12px}
+.fleet .agent-sources form{padding:14px;background:#f6f9ff;border:1px dashed #abbfe7;border-radius:9px;margin-bottom:12px;display:flex;align-items:end;gap:12px;flex-wrap:wrap}
+.fleet .agent-sources form label{display:grid;gap:6px;flex:1 1 150px;min-width:0}
+.fleet .agent-sources form label:first-child{flex:2 1 235px}
+.fleet .agent-sources form :is(input,select){width:100%;min-width:0;box-sizing:border-box;background:white;height:36px;border:1px solid #cfdaeb;border-radius:6px;padding:6px}
+.fleet .agent-sources form small{width:100%}
+.fleet .agent-sources [role=alert]{color:#b43535}
+.fleet .agent-sources [role=status]{color:#0c7252}
+.fleet .agent-current-target button{margin-left:auto}
+.fleet .fleet-risk{display:block;margin:15px 0;padding:12px;border-radius:8px;background:#fff2e5;color:#8c421a;line-height:1.6}
+.fleet .fleet-risk input{width:16px;height:16px;vertical-align:middle}
+.fleet .fleet-tag.incompatible{background:#ffeded;color:#a12929}
+.content .fleet table td small{display:block;font-size:11px;line-height:1.5;color:#627491}

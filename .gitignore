@@ -21,7 +21,7 @@ bin/
 .DS_Store
 
 # Compiled binaries (project-specific)
-gmha
+/gmha
 gmha-web
 gmha-web.*
 gmha.*
@@ -41,3 +41,10 @@ node_modules/
 # Temporary files
 *.tmp
 *.log
+
+# Offline release signing key and local build staging
+/.release-private/
+
+!/cmd/gmha/
+!/cmd/gmha/main.go
+!/packaging/macos/GMHA

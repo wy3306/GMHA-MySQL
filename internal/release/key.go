@@ -1,0 +1,3 @@
+package release
+
+const PublicKey = "86b6fbe2a151bb83ac2098e9d62c30c5b267c3fdee98aa9e9203a4eba63d1959"

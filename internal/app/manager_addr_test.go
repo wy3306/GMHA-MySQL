@@ -101,3 +101,37 @@ func localAddr(ip string, prefix int, interfaceName string) managerLocalAddr {
 		interfaceName: interfaceName,
 	}
 }
+
+func TestRouteRefreshAfterDHCPChange(t *testing.T) {
+	locals := []managerLocalAddr{localAddr("10.0.0.1", 8, "eth1"), localAddr("10.2.3.170", 24, "eth0")}
+	for _, tc := range []struct{ target, route, want string }{
+		{"10.2.3.10", "", "10.2.3.170"},
+		{"10.4.5.10", "10.0.0.1", "10.0.0.1"},
+		{"172.31.5.1", "10.2.3.170", "10.2.3.170"},
+	} {
+		got := selectManagerHostCandidates(net.ParseIP(tc.target), "10.2.3.40", locals, net.ParseIP(tc.route))
+		if !reflect.DeepEqual(got, []string{tc.want}) {
+			t.Errorf("target %s: %v", tc.target, got)
+		}
+	}
+}
+
+func TestAutoListenerHealthUsesLocalHTTP(t *testing.T) {
+	got, err := localManagerHealthURL(ManagerRuntimeConfig{ListenGRPC: "auto:9100", ListenHTTP: "127.0.0.1:8080", ManagerHTTPAddr: "http://192.168.31.40:8080"})
+	if err != nil || got != "http://127.0.0.1:8080/api/v1/healthz" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestRefreshAutoManagerAddressesAfterDHCP(t *testing.T) {
+	locals := []managerLocalAddr{localAddr("192.168.31.112", 24, "en0")}
+	cfg := ManagerRuntimeConfig{ListenGRPC: "auto:9100", ManagerHTTPAddr: "http://192.168.31.170:8080", ManagerGRPCAddr: "192.168.31.170:9100"}
+	got := refreshAutoManagerAddresses(cfg, locals)
+	if got.ManagerHTTPAddr != "http://192.168.31.112:8080" || got.ManagerGRPCAddr != "192.168.31.112:9100" {
+		t.Fatal(got)
+	}
+	cfg.ManagerHTTPAddr = "https://example.com"
+	if refreshAutoManagerAddresses(cfg, locals) != cfg {
+		t.Fatal("overrode DNS")
+	}
+}

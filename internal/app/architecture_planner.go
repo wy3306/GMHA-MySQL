@@ -62,7 +62,10 @@ func (s *HAService) PlanArchitectureAdjustment(ctx context.Context, clusterID st
 				if machine, ok := machineByID[node.MachineID]; ok && strings.TrimSpace(machine.Name) != "" {
 					name = machine.Name
 				}
-				plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("节点 %s 无法执行架构切换：%s，请先升级该节点 Agent", name, reason))
+				if strings.Contains(reason, "版本过旧") {
+					reason += "，请先升级该节点 Agent"
+				}
+				plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("节点 %s 无法执行架构切换：%s", name, reason))
 			}
 		}
 	}

@@ -151,8 +151,8 @@ func (r *MySQLInstanceRepository) UpdateStatus(ctx context.Context, machineID st
 	_, err := r.db.ExecContext(ctx, `
 		update mysql_instances
 		set status = ?, updated_at = ?
-		where machine_id = ? and port = ?
-	`, status, time.Now().UTC().Format(time.RFC3339), machineID, port)
+		where machine_id = ? and port = ? and status <> ?
+	`, status, time.Now().UTC().Format(time.RFC3339), machineID, port, status)
 	return err
 }
 

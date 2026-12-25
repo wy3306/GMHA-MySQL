@@ -144,6 +144,7 @@ func defaultAlertRules() []alertdomain.Rule {
 		defaultAlertRule("SSH 服务探测失败", "host_ssh_probe_ok", "==", 2, alertLevel(critical, 0)),
 
 		// Agent availability and self-observation.
+		defaultAlertRule("Agent WebSocket 任务通道中断", "agent_task_channel_alive", "==", 3, alertLevel(critical, 0)),
 		defaultAlertRule("Agent 心跳中断", "agent_heartbeat_alive", "==", 1, alertLevel(fatal, 0)),
 		defaultAlertRule("Agent 健康状态异常", "agent_overall_health", ">=", 2, alertLevel(warning, 1)),
 		defaultAlertRule("Agent 健康检查失败", "agent_health_check_failed", ">=", 2, alertLevel(warning, 1)),
@@ -152,6 +153,11 @@ func defaultAlertRules() []alertdomain.Rule {
 
 		// MySQL availability and connection capacity. Restart events are emitted
 		// by the uptime observer and classified as manual or unexpected.
+		defaultAlertRule("异步复制主库不可用或只读", "mysql_async_primary_unavailable", "==", 1, alertLevel(fatal, 1)),
+		defaultAlertRule("MGR 无可写主节点", "mysql_mgr_no_writable_primary", "==", 1, alertLevel(fatal, 1)),
+		defaultAlertRule("MGR 在线成员不足多数", "mysql_mgr_no_quorum", "==", 1, alertLevel(fatal, 1)),
+		defaultAlertRule("MGR 成员探测不完整", "mysql_mgr_probe_failed", "==", 1, alertLevel(critical, 1)),
+		defaultAlertRule("MGR 全组自动恢复失败", "mysql_mgr_recovery_failed", "==", 1, alertLevel(fatal, 1)),
 		defaultAlertRule("MySQL 无法连接", "mysql_connectivity", "==", 2, alertLevel(fatal, 0)),
 		defaultAlertRule("MySQL 进程停止", "mysql_process_alive", "==", 2, alertLevel(fatal, 0)),
 		defaultAlertRule("MySQL 端口未监听", "mysql_port_listening", "==", 2, alertLevel(critical, 0)),
@@ -697,6 +703,19 @@ func (s *AlertService) evaluatePayload(ctx context.Context, payload hbdomain.Hea
 	}
 	metrics := alertEvaluationMetrics(payload.Metrics)
 	s.observeMySQLRestarts(ctx, payload, metrics, filters)
+	var pending map[string]alertdomain.EvaluationState
+	if batch, ok := s.repo.(interface {
+		SaveNormalEvaluations(context.Context, map[string]alertdomain.EvaluationState) error
+	}); ok {
+		pending = make(map[string]alertdomain.EvaluationState)
+		defer func() {
+			if err := batch.SaveNormalEvaluations(ctx, pending); err != nil {
+				for _, state := range pending {
+					_ = s.repo.SaveEvaluationState(ctx, state)
+				}
+			}
+		}()
+	}
 	for _, metric := range metrics {
 		numeric, _ := metricNumber(metric.Value)
 		for _, rule := range byMetric[metric.Name] {
@@ -710,10 +729,11 @@ func (s *AlertService) evaluatePayload(ctx context.Context, payload hbdomain.Hea
 				continue
 			}
 			if alertFiltered(filters, rule, payload, metric) {
+				delete(pending, fingerprint(rule.ID, payload.MachineID, metric.Labels))
 				s.suppressEvaluation(ctx, rule, payload, metric, numeric)
 				continue
 			}
-			s.evaluate(ctx, rule, payload, metric, numeric)
+			s.evaluate(ctx, rule, payload, metric, numeric, pending)
 		}
 	}
 }
@@ -884,17 +904,22 @@ func alertEvaluationMetrics(metrics []dynamicdomain.MetricResult) []dynamicdomai
 	return out
 }
 
-func (s *AlertService) evaluate(ctx context.Context, rule alertdomain.Rule, payload hbdomain.HeartbeatPayload, metric dynamicdomain.MetricResult, v float64) {
+func (s *AlertService) evaluate(ctx context.Context, rule alertdomain.Rule, payload hbdomain.HeartbeatPayload, metric dynamicdomain.MetricResult, v float64, pending map[string]alertdomain.EvaluationState) {
 	fp := fingerprint(rule.ID, payload.MachineID, metric.Labels)
-	state, _, err := s.repo.GetEvaluationState(ctx, fp)
-	if err != nil {
-		return
+	state, found := pending[fp]
+	if !found {
+		var err error
+		state, found, err = s.repo.GetEvaluationState(ctx, fp)
+		if err != nil {
+			return
+		}
 	}
 	if !metric.CollectedAt.IsZero() && !state.LastSampleAt.IsZero() && !metric.CollectedAt.After(state.LastSampleAt) {
 		return
 	}
 	now := time.Now().UTC()
 	level, firing := matchingThreshold(rule, v)
+	steady := found && !firing && state.Consecutive == 0
 	if firing {
 		state.Consecutive++
 	} else {
@@ -905,7 +930,12 @@ func (s *AlertService) evaluate(ctx context.Context, rule alertdomain.Rule, payl
 	state.LastValue = v
 	state.LastSampleAt = metric.CollectedAt.UTC()
 	state.UpdatedAt = now
-	_ = s.repo.SaveEvaluationState(ctx, state)
+	if steady && pending != nil {
+		pending[fp] = state
+	} else {
+		delete(pending, fp)
+		_ = s.repo.SaveEvaluationState(ctx, state)
+	}
 	activeEvents, err := s.activeEventsForTarget(ctx, rule, payload.MachineID, metric.Labels, fp)
 	if err != nil {
 		return
@@ -2029,4 +2059,15 @@ func sameAlertTarget(left, right map[string]string) bool {
 func stableID(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
 	return hex.EncodeToString(sum[:12])
+}
+
+// TopologyAlertMetrics are evaluated by Manager, independently of agent heartbeats.
+func TopologyAlertMetrics() []dynamicdomain.PerformanceMetricDefinition {
+	var result []dynamicdomain.PerformanceMetricDefinition
+	for _, r := range defaultAlertRules() {
+		if strings.HasPrefix(r.Metric, "mysql_mgr_") || r.Metric == "mysql_async_primary_unavailable" {
+			result = append(result, dynamicdomain.PerformanceMetricDefinition{Name: r.Metric, DisplayName: r.Name, Scope: "mysql", Category: "health", Unit: "0/1", ValueKind: "state", Aggregation: "max", Available: true, Description: "Manager 按集群检测，1 表示异常，0 表示正常"})
+		}
+	}
+	return result
 }

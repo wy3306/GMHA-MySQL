@@ -200,8 +200,19 @@ func (u *InstallAgentUsecase) Execute(ctx context.Context, req InstallAgentReque
 			return u.fail(ctx, machine.ID, installDir, agentID, fmt.Errorf("%s: %w", step.errMsg, err))
 		}
 	}
-	if err := u.sshClient.Upload(ctx, endpoint, auth, installDir+"/agentd", binary, "0755"); err != nil {
+	candidate := fmt.Sprintf("%s/.agentd-install-%d", installDir, time.Now().UnixNano())
+	if err := u.sshClient.Upload(ctx, endpoint, auth, candidate, binary, "0755"); err != nil {
 		return u.fail(ctx, machine.ID, installDir, agentID, fmt.Errorf("failed to upload agent binary to %s: %w", installDir, err))
+	}
+	if req.Version != "" {
+		out, e := u.sshClient.RunOutput(ctx, endpoint, auth, shellQuote(candidate)+" --version")
+		if e != nil || !strings.EqualFold(strings.TrimSpace(string(out)), req.Version) {
+			_ = u.sshClient.Run(ctx, endpoint, auth, "rm -f -- "+shellQuote(candidate))
+			return u.fail(ctx, machine.ID, installDir, agentID, fmt.Errorf("Agent 安装包版本不匹配，标记为 %s，实际 %q，检测错误 %v", req.Version, strings.TrimSpace(string(out)), e))
+		}
+	}
+	if err := u.sshClient.Run(ctx, endpoint, auth, "mv -f -- "+shellQuote(candidate)+" "+shellQuote(installDir+"/agentd")); err != nil {
+		return u.fail(ctx, machine.ID, installDir, agentID, err)
 	}
 	if err := u.sshClient.Upload(ctx, endpoint, auth, installDir+"/agent.yaml", configBytes, "0644"); err != nil {
 		return u.fail(ctx, machine.ID, installDir, agentID, fmt.Errorf("failed to upload agent config to %s: %w", installDir, err))

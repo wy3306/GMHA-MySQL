@@ -141,6 +141,7 @@ type DigestSnapshot struct {
 // InstanceStatus makes partial failures explicit instead of silently returning
 // incomplete cluster-wide results.
 type InstanceStatus struct {
+	Source                     string    `json:"source,omitempty"` // Live response only. Historical coverage uses CollectionMode.
 	Instance                   Instance  `json:"instance"`
 	Status                     string    `json:"status"`
 	CollectionMode             string    `json:"collection_mode"`

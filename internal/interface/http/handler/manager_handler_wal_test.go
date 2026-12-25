@@ -58,3 +58,14 @@ func TestManagerHandlerDatabaseWALRequiresConfirmation(t *testing.T) {
 		t.Fatalf("code=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestWALPolicyUpdate(t *testing.T) {
+	h := newWALHandlerTest(t)
+	for body, want := range map[string]int{`{}`: 400, `{"limit_bytes":-2}`: 400, `{"limit_bytes":0}`: 200, `{"limit_bytes":-1}`: 200, `{"limit_bytes":268435456}`: 200} {
+		out := httptest.NewRecorder()
+		h.HandleDatabaseWAL(out, httptest.NewRequest(http.MethodPut, "/api/v1/manager/database/wal", strings.NewReader(body)))
+		if out.Code != want {
+			t.Fatalf("%s: %d %s", body, out.Code, out.Body.String())
+		}
+	}
+}

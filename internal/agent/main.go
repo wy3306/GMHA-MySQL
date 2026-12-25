@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	agentcollect "gmha/internal/agent/collect"
@@ -38,15 +39,30 @@ func Run(ctx context.Context, cfg Config) error {
 		agenthandler.NewMySQLTopologyHandler(),
 		agenthandler.NewFlameGraphHandler(),
 	)
-	receiver := agentcore.NewReceiver(strings.Join(cfg.ManagerHTTPAddrs, ","), cfg.AgentID, cfg.MachineID, dispatcher)
-	go func() {
-		_ = receiver.Run(ctx)
-	}()
-
 	startedAt := time.Now().UTC()
-	return retryHeartbeat(ctx, 5*time.Second, func(ctx context.Context) error {
-		return runHeartbeatSession(ctx, cfg, startedAt)
-	})
+	var lastProbe atomic.Int64
+	updates := make(chan Config)
+	go watchRoute(ctx, cfg, func() bool { return time.Since(time.Unix(lastProbe.Load(), 0)) < 30*time.Second }, updates)
+	for ctx.Err() == nil {
+		session, cancel := context.WithCancel(ctx)
+		receiver := agentcore.NewReceiver(strings.Join(cfg.ManagerHTTPAddrs, ","), cfg.AgentID, cfg.MachineID, dispatcher)
+		receiver.InstallDir = cfg.InstallDir
+		receiver.TaskContext = ctx
+		receiver.OnProbe = func() { lastProbe.Store(time.Now().Unix()) }
+		done := make(chan struct{})
+		go func(current Config) {
+			defer close(done)
+			retryHeartbeat(session, 5*time.Second, func(c context.Context) error { return runHeartbeatSession(c, current, startedAt) })
+		}(cfg)
+		go receiver.Run(session)
+		select {
+		case <-ctx.Done():
+		case cfg = <-updates:
+		}
+		cancel()
+		<-done
+	}
+	return nil
 }
 
 // Keep task execution alive while the heartbeat transport reconnects.

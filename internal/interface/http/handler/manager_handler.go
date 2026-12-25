@@ -63,6 +63,23 @@ func (h *ManagerHandler) HandleDatabaseWAL(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		writeJSON(w, http.StatusOK, status)
+	case http.MethodPut:
+		var req struct {
+			Limit *int64 `json:"limit_bytes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Limit == nil {
+			writeError(w, http.StatusBadRequest, app.ErrInvalidWALLimit)
+			return
+		}
+		if err := h.maintenance.SetWALLimit(r.Context(), *req.Limit); err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, app.ErrInvalidWALLimit) || errors.Is(err, app.ErrWALCleanupUnsupported) {
+				code = http.StatusBadRequest
+			}
+			writeError(w, code, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, req)
 	case http.MethodPost:
 		var req struct {
 			Confirm bool `json:"confirm"`

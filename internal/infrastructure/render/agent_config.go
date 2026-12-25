@@ -2,12 +2,14 @@ package render
 
 import (
 	"bytes"
+	"os"
+	"strings"
 	"text/template"
 
 	agentusecase "gmha/internal/usecase/agent"
 )
 
-type Renderer struct{}
+type Renderer struct{ RoutePublicKey string }
 
 func NewRenderer() *Renderer {
 	return &Renderer{}
@@ -24,6 +26,12 @@ manager_grpc_addr: {{ .ManagerGRPCAddr }}
 heartbeat_interval: {{ .HeartbeatInterval }}
 token: {{ .Token }}
 `
+	if r.RoutePublicKey != "" {
+		if name, _ := os.Hostname(); strings.HasSuffix(name, ".local") && !strings.ContainsAny(name, "\r\n") {
+			tpl += "manager_route_name: " + name + "\n"
+		}
+		tpl += "manager_route_public_key: " + r.RoutePublicKey + "\n"
+	}
 	return executeTemplate("agent-config", tpl, input)
 }
 

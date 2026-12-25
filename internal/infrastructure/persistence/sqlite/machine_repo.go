@@ -74,8 +74,8 @@ func (r *MachineRepository) UpdateStatus(ctx context.Context, machineID string, 
 	_, err := r.db.ExecContext(ctx, `
 		update machines
 		set status = ?, last_error = ?, updated_at = ?
-		where id = ?
-	`, string(status), lastError, time.Now().UTC().Format(time.RFC3339), machineID)
+		where id = ? and (status <> ? or last_error <> ?)
+ `, string(status), lastError, time.Now().UTC().Format(time.RFC3339), machineID, string(status), lastError)
 	return err
 }
 
@@ -201,4 +201,29 @@ func scanMachine(scanner rowScanner) (machinedomain.Machine, error) {
 	item.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 	item.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
 	return item, nil
+}
+
+// ListTaskTargets fetches only the public labels needed by a task page.
+func (r *MachineRepository) ListTaskTargets(ctx context.Context, ids []string) ([]machinedomain.Machine, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := r.db.QueryContext(ctx, "select id,name,ip,cluster_name from machines where id in ("+sqlPlaceholders(len(ids))+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []machinedomain.Machine
+	for rows.Next() {
+		var m machinedomain.Machine
+		if err := rows.Scan(&m.ID, &m.Name, &m.IP, &m.Cluster); err != nil {
+			return nil, err
+		}
+		list = append(list, m)
+	}
+	return list, rows.Err()
 }

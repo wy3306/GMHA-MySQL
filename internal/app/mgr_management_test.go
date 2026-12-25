@@ -200,3 +200,65 @@ func TestRecoveryAccountRotationRequiresEveryMemberOnline(t *testing.T) {
 		t.Fatalf("healthy rotation was not prepared: script=%s err=%v", script, err)
 	}
 }
+
+func TestMGRFullOutageMonitoring(t *testing.T) {
+	intent := hadomain.TopologyIntent{ClusterID: "demo", MGRGroupName: "g"}
+	var status MGRManagementStatus
+	for _, id := range []string{"a", "b", "c"} {
+		intent.Nodes = append(intent.Nodes, hadomain.ArchitectureNodeRequest{MachineID: id, Port: 3306})
+		status.Members = append(status.Members, MGRManagementMember{MachineID: id, Port: 3306, ServerUUID: id, GroupName: "g", State: "OFFLINE", Reachable: true, ReadOnly: true, SuperReadOnly: true})
+	}
+	if !mgrCanReboot(intent, status) {
+		t.Fatal("expected complete outage")
+	}
+	repo := newAlertMemoryRepo()
+	s := HAService{alerts: NewAlertService(repo)}
+	if err := s.alerts.EnsureDefaults(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		s.reportMGR(t.Context(), intent, status, false)
+		count := 0
+		for _, e := range repo.events {
+			if e.Status == "firing" {
+				count++
+			}
+		}
+		if count != want {
+			t.Fatalf("wanted %d firing, got %d", want, count)
+		}
+	}
+	check(2)
+	m := &status.Members[0]
+	saved := *m
+	m.Reachable = false
+	check(3)
+	for _, change := range []func(){func() { m.Reachable = false }, func() { m.GroupName = "other" }, func() { m.ServerUUID = "b" }, func() { m.State = "RECOVERING" }, func() { m.ApplyQueue = 1 }, func() { m.ReadOnly = false }, func() { m.Port = 3307 }} {
+		*m = saved
+		change()
+		if mgrCanReboot(intent, status) {
+			t.Fatalf("unsafe reboot: %+v", m)
+		}
+	}
+	*m = saved
+	for i := range status.Members {
+		status.Members[i].State = "ONLINE"
+		status.Members[i].Role = "SECONDARY"
+	}
+	m.Role = "PRIMARY"
+	check(1)
+	m.ReadOnly = false
+	m.SuperReadOnly = false
+	status.Healthy = true
+	check(0)
+}
+
+func TestMGRDependencyTrackingVersion(t *testing.T) {
+	for version, want := range map[string]bool{"8.0.44": true, "8.4.0": false} {
+		cmd := mgrConfigCommand(hadomain.ArchitectureAdjustmentRequest{}, hadomain.ArchitectureNodeRequest{}, machinedomain.Machine{}, mysqlapp.Instance{Version: version}, "", "")
+		if strings.Contains(cmd, "binlog_transaction_dependency_tracking=WRITESET") != want {
+			t.Fatal(version)
+		}
+	}
+}

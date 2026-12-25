@@ -75,6 +75,9 @@ const (
 
 // Task 是任务实体的领域模型，表示一个需要 Agent 执行的工作单元。
 type Task struct {
+	MachineName     string `json:"MachineName,omitempty"`
+	MachineIP       string `json:"MachineIP,omitempty"`
+	Cluster         string `json:"Cluster,omitempty"`
 	ID              string
 	ParentTaskID    string
 	Visibility      Visibility
@@ -143,11 +146,12 @@ type PlatformOperationSpec struct {
 }
 
 type ListQuery struct {
-	Offset   int
-	Limit    int
-	Keyword  string
-	Statuses []Status
-	Types    []Type
+	MatchingMachines []string
+	Offset           int
+	Limit            int
+	Keyword          string
+	Statuses         []Status
+	Types            []Type
 }
 
 // ExecCommandStep allows an exec task to expose a complete, individually
@@ -182,6 +186,8 @@ type FlameGraphResult struct {
 // deliberately separate from the generic exec task capability: older Agents
 // can execute shell commands but would pass the placeholder to mysql literally.
 const CapabilityMySQLDefaultsFile = "feature:mysql-defaults-file-v1"
+
+const CapabilityTaskPing = "feature:task-ping-v1"
 
 // CapabilityTaskStepResumeV1 marks Agents that understand the status carried
 // by DispatchStep and skip steps that succeeded on an earlier attempt.

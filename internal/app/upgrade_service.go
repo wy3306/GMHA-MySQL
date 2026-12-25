@@ -46,20 +46,22 @@ type UpgradeJob struct {
 }
 
 type UpgradeOverview struct {
-	AgentBuildAvailable    bool                  `json:"agent_build_available"`
-	ManagerSourceAvailable bool                  `json:"manager_source_available"`
-	ManagerAutoRebuild     bool                  `json:"manager_auto_rebuild"`
-	ManagerSourceDir       string                `json:"manager_source_dir,omitempty"`
-	ManagerWatchError      string                `json:"manager_watch_error,omitempty"`
-	ManagerVersion         string                `json:"manager_version"`
-	ManagerLatestVersion   string                `json:"manager_latest_version"`
-	AgentRunningVersion    string                `json:"agent_running_latest_version"`
-	AgentLatestVersion     string                `json:"agent_latest_version"`
-	AgentTotal             int                   `json:"agent_total"`
-	AgentVersions          []UpgradeVersionCount `json:"agent_versions"`
-	ManagerPackages        []UpgradePackageView  `json:"manager_packages"`
-	AgentPackages          []UpgradePackageView  `json:"agent_packages"`
-	Storage                UpgradeStorageInfo    `json:"storage"`
+	Release                ReleaseStatus                  `json:"release"`
+	AgentBuildAvailable    bool                           `json:"agent_build_available"`
+	ManagerSourceAvailable bool                           `json:"manager_source_available"`
+	ManagerAutoRebuild     bool                           `json:"manager_auto_rebuild"`
+	ManagerSourceDir       string                         `json:"manager_source_dir,omitempty"`
+	ManagerWatchError      string                         `json:"manager_watch_error,omitempty"`
+	ManagerVersion         string                         `json:"manager_version"`
+	ManagerLatestVersion   string                         `json:"manager_latest_version"`
+	AgentRunningVersion    string                         `json:"agent_running_latest_version"`
+	AgentLatestVersion     string                         `json:"agent_latest_version"`
+	AgentTotal             int                            `json:"agent_total"`
+	AgentVersions          []UpgradeVersionCount          `json:"agent_versions"`
+	ManagerPackages        []UpgradePackageView           `json:"manager_packages"`
+	AgentDefaults          map[string]AgentInstallDefault `json:"agent_defaults"`
+	AgentPackages          []UpgradePackageView           `json:"agent_packages"`
+	Storage                UpgradeStorageInfo             `json:"storage"`
 }
 
 type UpgradeVersionCount struct {
@@ -90,6 +92,7 @@ type UpgradeStorageInfo struct {
 }
 
 type UpgradeService struct {
+	feed        *releaseFeed
 	mu          sync.RWMutex
 	jobs        map[string]UpgradeJob
 	statePath   string
@@ -101,7 +104,7 @@ type UpgradeService struct {
 }
 
 func NewUpgradeService(statePath string, packages *PackageService, agents *AgentService, managerRuntime *ManagerRuntimeService) *UpgradeService {
-	s := &UpgradeService{statePath: statePath, packages: packages, agents: agents, runtime: managerRuntime, jobs: make(map[string]UpgradeJob)}
+	s := &UpgradeService{feed: newReleaseFeed(filepath.Join(filepath.Dir(statePath), "release-source.json")), statePath: statePath, packages: packages, agents: agents, runtime: managerRuntime, jobs: make(map[string]UpgradeJob)}
 	if root, err := findRepoRoot(); err == nil {
 		s.watchStatus = ManagerSourceWatchStatus{Available: true, SourceDir: root}
 	}
@@ -157,6 +160,10 @@ func (s *UpgradeService) Overview(ctx context.Context) (UpgradeOverview, error) 
 		relation := versionRelation(managerVersion, item.Version)
 		managerViews = append(managerViews, UpgradePackageView{PackageItem: item, Relation: relation})
 	}
+	pins, pinErr := s.packages.agentDefaults()
+	if pinErr != nil {
+		return UpgradeOverview{}, pinErr
+	}
 	agentViews := make([]UpgradePackageView, 0, len(agentPackages))
 	agentKnownVersions := make([]string, 0, len(versionCounts)+len(agentPackages))
 	for version := range versionCounts {
@@ -196,6 +203,7 @@ func (s *UpgradeService) Overview(ctx context.Context) (UpgradeOverview, error) 
 		ManagerBackupPattern: executable + ".backup-<version>", AgentInstallPattern: "<Agent InstallDir>/agentd", AgentBackupPattern: "<Agent InstallDir>/agentd.backup-<version>",
 	}
 	return UpgradeOverview{
+		Release:                s.feed.snapshot(),
 		AgentBuildAvailable:    agentSourceAvailable(),
 		ManagerSourceAvailable: s.ManagerSourceWatchStatus().Available,
 		ManagerAutoRebuild:     s.ManagerSourceWatchStatus().Enabled,
@@ -208,8 +216,8 @@ func (s *UpgradeService) Overview(ctx context.Context) (UpgradeOverview, error) 
 		AgentTotal:             len(agents),
 		AgentVersions:          versions,
 		ManagerPackages:        managerViews,
-		AgentPackages:          agentViews,
-		Storage:                storage,
+		AgentDefaults:          pins, AgentPackages: agentViews,
+		Storage: storage,
 	}, nil
 }
 
@@ -232,6 +240,9 @@ func (s *UpgradeService) Get(id string) (UpgradeJob, bool) {
 }
 
 func (s *UpgradeService) StartAgentUpgrade(packageName string, targets []string) (UpgradeJob, error) {
+	return s.StartAgentChange(packageName, targets, "", "")
+}
+func (s *UpgradeService) StartAgentChange(packageName string, targets []string, confirmFrom, confirmTo string) (UpgradeJob, error) {
 	packageName = strings.TrimSpace(packageName)
 	if packageName == "" || len(targets) == 0 {
 		return UpgradeJob{}, errors.New("安装包和至少一个目标 Agent 必填")
@@ -248,15 +259,8 @@ func (s *UpgradeService) StartAgentUpgrade(packageName string, targets []string)
 		if !ok {
 			return UpgradeJob{}, fmt.Errorf("Agent %s 不存在", ip)
 		}
-		comparison, comparable := compareComponentVersions(view.Version, item.Version)
-		if !comparable {
-			return UpgradeJob{}, fmt.Errorf("Agent %s 当前版本 %q 无法与目标版本 %s 比较", ip, view.Version, item.Version)
-		}
-		if comparison == 0 {
-			return UpgradeJob{}, fmt.Errorf("Agent %s 已经是目标版本 %s", ip, item.Version)
-		}
-		if comparison > 0 {
-			return UpgradeJob{}, fmt.Errorf("禁止将 Agent %s 从 %s 降级到 %s", ip, componentVersion(view.Version), item.Version)
+		if e := validateAgentChange(view.Version, item.Version, confirmFrom, confirmTo, len(targets)); e != nil {
+			return UpgradeJob{}, fmt.Errorf("Agent %s: %w", ip, e)
 		}
 	}
 	content, err := os.ReadFile(path)
@@ -266,11 +270,11 @@ func (s *UpgradeService) StartAgentUpgrade(packageName string, targets []string)
 	if len(content) < 4 {
 		return UpgradeJob{}, errors.New("Agent 安装包为空或不是有效二进制")
 	}
-	if err := validateAgentBinary(content, item.Arch); err != nil {
+	if err := checkAgentPackage(item, content); err != nil {
 		return UpgradeJob{}, err
 	}
 	job := s.newJob("agent", targets, item, "mixed", []string{"升级前检查", "校验安装包", "备份并替换 Agent", "重启 Agent", "心跳与版本后检"})
-	go s.runAgent(job.ID, item.Version, item.Arch, content)
+	go s.runAgent(job.ID, item, content, confirmFrom, confirmTo)
 	return job, nil
 }
 
@@ -472,8 +476,10 @@ func (s *UpgradeService) newJob(component string, targets []string, pkg PackageI
 	return job
 }
 
-func (s *UpgradeService) runAgent(id, version, packageArch string, binary []byte) {
-	s.step(id, 0, "running", "检查 SSH 连接、架构与当前版本；支持离线 Agent")
+func (s *UpgradeService) runAgent(id string, item PackageItem, binary []byte, confirmFrom, confirmTo string) {
+	version, packageArch := item.Version, item.Arch
+	online := map[string]PackageItem{}
+	s.step(id, 0, "running", "检查任务通道、机器架构与当前版本")
 	job, _ := s.Get(id)
 	binaries := make(map[string][]byte)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
@@ -489,6 +495,22 @@ func (s *UpgradeService) runAgent(id, version, packageArch string, binary []byte
 			s.fail(id, 0, fmt.Errorf("%s 升级前检查失败：机器不存在", ip))
 			return
 		}
+		if e := validateAgentChange(view.Version, version, confirmFrom, confirmTo, len(job.Targets)); e != nil {
+			s.fail(id, 0, e)
+			return
+		}
+		if view.TaskConnected && (view.Arch == "x86_64" || view.Arch == "aarch64") {
+			chosen := item
+			if view.Arch != normalizeComponentArch(packageArch) {
+				chosen, _, err = s.pairedAgentPackage(version, view.Arch)
+				if err != nil {
+					s.fail(id, 0, fmt.Errorf("%s: %w", ip, err))
+					return
+				}
+			}
+			online[ip] = chosen
+			continue
+		}
 		_, targetArch, err := s.agents.detectRemotePlatform(ctx, machine)
 		if err != nil {
 			s.fail(id, 0, fmt.Errorf("%s SSH 平台检查失败: %w", ip, err))
@@ -503,11 +525,26 @@ func (s *UpgradeService) runAgent(id, version, packageArch string, binary []byte
 			}
 		}
 	}
-	s.step(id, 0, "success", "目标 SSH 可达且架构兼容，当前版本已记录")
+	s.step(id, 0, "success", "已确认变更路径，替换前将验证二进制版本")
 	s.step(id, 1, "success", fmt.Sprintf("安装包已读取，目标版本 %s", version))
 	s.step(id, 2, "running", "逐台备份并原子替换 Agent 二进制")
 	for _, ip := range job.Targets {
-		if _, err := s.agents.UpgradeByIPBinary(ctx, ip, version, binaries[ip]); err != nil {
+		var err error
+		if selected, ok := online[ip]; ok {
+			err = s.agents.changeOnlinePackage(ctx, ip, selected, confirmFrom, confirmTo)
+		} else {
+			current, ok, e := s.agents.GetViewByIP(ctx, ip)
+			if e != nil || !ok {
+				s.fail(id, 2, fmt.Errorf("无法重新确认 %s 的版本", ip))
+				return
+			}
+			if e = validateAgentChange(current.Version, version, confirmFrom, confirmTo, len(job.Targets)); e != nil {
+				s.fail(id, 2, e)
+				return
+			}
+			_, err = s.agents.UpgradeByIPBinary(ctx, ip, version, binaries[ip])
+		}
+		if err != nil {
 			s.fail(id, 2, fmt.Errorf("%s: %w", ip, err))
 			return
 		}
@@ -517,7 +554,7 @@ func (s *UpgradeService) runAgent(id, version, packageArch string, binary []byte
 	s.step(id, 4, "running", "核对新鲜心跳与上报版本")
 	for _, ip := range job.Targets {
 		view, ok, err := s.agents.GetViewByIP(ctx, ip)
-		if err != nil || !ok || !strings.EqualFold(view.Version, version) {
+		if err != nil || !ok || !view.TaskConnected || !strings.EqualFold(view.Version, version) {
 			s.fail(id, 4, fmt.Errorf("%s 版本后检失败：上报 %s，期望 %s", ip, view.Version, version))
 			return
 		}
@@ -811,7 +848,7 @@ func (s *UpgradeService) verifyManagerAfterRestart(id string) {
 		s.fail(id, 4, err)
 		return
 	}
-	healthURL, err := managerHealthURL(status.Config.ManagerHTTPAddr)
+	healthURL, err := localManagerHealthURL(status.Config)
 	if err != nil {
 		s.fail(id, 4, err)
 		return
@@ -878,26 +915,30 @@ func (s *UpgradeService) saveLocked() error {
 
 // A batch selects a release version; each target receives its matching architecture.
 func (s *UpgradeService) agentBinaryForVersion(version, arch string) ([]byte, error) {
+	_, b, e := s.pairedAgentPackage(version, arch)
+	return b, e
+}
+func (s *UpgradeService) pairedAgentPackage(version, arch string) (PackageItem, []byte, error) {
 	items, err := s.packages.List("gmha-agent", "")
 	if err != nil {
-		return nil, err
+		return PackageItem{}, nil, err
 	}
 	for _, item := range items {
 		if !strings.EqualFold(componentVersion(item.Version), componentVersion(version)) || normalizeComponentArch(item.Arch) != normalizeComponentArch(arch) {
 			continue
 		}
-		_, path, err := s.resolvePackage("gmha-agent", item.Name)
+		verified, path, err := s.resolvePackage("gmha-agent", item.Name)
 		if err != nil {
-			return nil, err
+			return PackageItem{}, nil, err
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, err
+			return PackageItem{}, nil, err
 		}
-		if err := validateAgentBinary(data, arch); err != nil {
-			return nil, err
+		if err := checkAgentPackage(verified, data); err != nil {
+			return PackageItem{}, nil, err
 		}
-		return data, nil
+		return verified, data, nil
 	}
-	return nil, fmt.Errorf("版本 %s 缺少 %s Agent 制品，请构建发布双架构版本或上传对应文件", version, arch)
+	return PackageItem{}, nil, fmt.Errorf("版本 %s 缺少 %s Agent 制品，请构建发布双架构版本或上传对应文件", version, arch)
 }

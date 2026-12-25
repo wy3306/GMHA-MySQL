@@ -46,13 +46,29 @@ type Settings struct {
 	UpdatedAt               time.Time `json:"updated_at"`
 }
 
+// Investigation stores bounded execution metadata, never raw tool output.
+type Investigation struct {
+	Engine   string            `json:"engine"`
+	Rounds   int               `json:"rounds"`
+	Tools    []ToolObservation `json:"tools,omitempty"`
+	Fallback bool              `json:"fallback,omitempty"`
+}
+type ToolObservation struct {
+	Name       string    `json:"name"`
+	Label      string    `json:"label"`
+	Target     string    `json:"target,omitempty"`
+	Status     string    `json:"status"`
+	StartedAt  time.Time `json:"started_at"`
+	DurationMS int64     `json:"duration_ms"`
+}
 type Message struct {
-	ID        string    `json:"id"`
-	SessionID string    `json:"session_id"`
-	Role      string    `json:"role"`
-	Content   string    `json:"content"`
-	PlanID    string    `json:"plan_id,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Investigation *Investigation `json:"investigation,omitempty"`
+	ID            string         `json:"id"`
+	SessionID     string         `json:"session_id"`
+	Role          string         `json:"role"`
+	Content       string         `json:"content"`
+	PlanID        string         `json:"plan_id,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
 }
 
 type ConversationSession struct {
@@ -214,16 +230,17 @@ type Finding struct {
 }
 
 type AnalysisRun struct {
-	ID         string     `json:"id"`
-	Trigger    string     `json:"trigger"`
-	ProviderID string     `json:"provider_id,omitempty"`
-	Status     string     `json:"status"`
-	Summary    string     `json:"summary,omitempty"`
-	Findings   []Finding  `json:"findings,omitempty"`
-	PlanIDs    []string   `json:"plan_ids,omitempty"`
-	Error      string     `json:"error,omitempty"`
-	StartedAt  time.Time  `json:"started_at"`
-	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	Investigation *Investigation `json:"investigation,omitempty"`
+	ID            string         `json:"id"`
+	Trigger       string         `json:"trigger"`
+	ProviderID    string         `json:"provider_id,omitempty"`
+	Status        string         `json:"status"`
+	Summary       string         `json:"summary,omitempty"`
+	Findings      []Finding      `json:"findings,omitempty"`
+	PlanIDs       []string       `json:"plan_ids,omitempty"`
+	Error         string         `json:"error,omitempty"`
+	StartedAt     time.Time      `json:"started_at"`
+	FinishedAt    *time.Time     `json:"finished_at,omitempty"`
 }
 
 type State struct {

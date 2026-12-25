@@ -4,6 +4,8 @@ GMHA（Go MySQL High Availability）是一套 Go 原生的 MySQL 高可用管理
 
 ## 项目入口
 
+[在线版本发布与升级](docs/update-feed.md)涵盖更新源配置、版本推送、签名构建、部署与回退。
+
 - [产品介绍网站](http://gmha.weiyaonas.club/)：功能概览、系统架构、产品截图与最新稳定版下载。
 - [在线演示网站](http://demo.weiyaonas.club/)：免密进入 admin，只读体验完整 GMHA 控制台，不会执行真实运维操作。
 - [GitHub Releases](https://github.com/wy3306/GMHA-MySQL/releases)：历史版本、Linux 安装包、独立升级制品与 SHA-256 校验文件。
@@ -11,7 +13,39 @@ GMHA（Go MySQL High Availability）是一套 Go 原生的 MySQL 高可用管理
 实例管理控制台 14 项操作的完整 HTTP 契约、异步结果读取方式与安全约束见 [实例管理 API 手册](docs/instance-management-api.md)。
 备份目标发现、策略管理、运行查询、批量备份以及物理恢复/时间点恢复/数据闪回的 HTTP 契约见 [备份恢复 API 手册](docs/backup-recovery-api.md)。
 
+## AI 运维调查
+
+Manager 内置 CloudWeGo Eino ADK。进入「AI 运维中心 → 模型接入」，配置支持工具调用的 OpenAI 兼容或 Anthropic 模型为默认模型。在「AI 运维助手」点击「核对主库状态」，或输入“仅诊断 Demo01，对比目标拓扑、实时读写状态、VIP 和最近告警，解释是否有可写主库”。展开回答下方的只读查询记录可核对工具、目标、状态与耗时。
+
+- 对话、巡检与任务失败分析复用同一套只读工具。登录后访问 `GET /api/v1/ai/capabilities`，其中 `runtime.read_tools` 列出当前账号可用的工具。定时巡检由 Manager 执行。
+- 实时角色检查使用 Manager 到已纳管 MySQL 的直连，单个集群最多 9 个实例。连接失败或无权限时需结合心跳和采样时间判断。工具不能执行自定义 SQL 或 Shell，变更仍走原有计划、预检和审批策略。
+- 单次调查最多 8 轮模型请求、12 次只读查询，同一工具对同一目标最多查询两次。模型首轮明确拒绝工具时，自动按原有快照方式重试一次。授权错误和网络错误不会触发降级。
+- 平台上下文及按需查询的结果会发给所配置的模型服务。请按数据出域要求选择模型。调查记录仅保存调用元数据，模型的最终回答可能包含取证结果。
+
 ## 版本更新记录
+
+### V0.4.0（2026-12-25）
+
+本次同时发布 Manager 和 Agent，以下变化覆盖自 V0.3.2 以来的更新。
+
+#### 版本与部署
+
+- Manager 支持配置更新源、定期检查和接收版本推送。通过 Ed25519 签名和 SHA-256 校验更新包，收到推送后仍需手动确认安装。
+- Agent 管理页支持上传本地安装包、按架构指定新机器的默认安装版本，并显示与已安装版本的关系。降级需逐台确认来源版本和目标版本。
+- 改进多网卡和 Manager 地址变化后的回连，增加通道探测和地址变更通知。
+
+#### 诊断与日常运维
+
+- SQL 诊断增加 Agent 本机采集路径，Manager 直连失败时可通过支持该能力的 Agent 采集。失败详情按实例展示。
+- 数据库巡检支持筛选和历史记录 Word 导出。任务中心改进进度跟踪、清理反馈和分页。
+- AI 运维调查支持按需调用只读工具并记录查询过程。优化 SQLite 历史数据保留和 WAL 管理。
+- 控制台主导航改用浅色主题，增加菜单搜索，统一主导航和集群菜单的选中样式。
+
+#### 安装与升级
+
+- Linux x86_64 全新安装请使用 `gmha-V0.4.0-linux-amd64.tar.gz`。单文件升级请按系统与架构选择 Manager（Linux、macOS）或 Agent（Linux）的 amd64、arm64 制品，使用同名 `.sha256` 校验。
+- 升级前备份 Manager 程序、配置和元数据库，确认没有活跃任务。先升级 Manager，再逐台升级 Agent，检查心跳、任务通道和 SQL 采集。旧版没有在线更新入口时，可先上传匹配平台的 Manager 单文件包。
+- [在线升级与回退说明](https://github.com/wy3306/GMHA-MySQL/blob/V0.4.0/docs/update-feed.md) · [展示网站](http://gmha.weiyaonas.club/) · [只读演示](http://demo.weiyaonas.club/)
 
 ### V0.3.2（2026-09-18）
 
@@ -175,12 +209,22 @@ Release 程序包提供独立的 `gmha-web` 启动器。执行 `./start-web.sh` 
 本地构建 Linux x86_64 程序包：
 
 ```bash
-./scripts/build-release.sh V0.3.2
+./scripts/build-release.sh V0.4.0
 ```
 
-构建结果位于 `dist/gmha-V0.3.2-linux-amd64.tar.gz`，并同时生成 SHA-256 校验文件。
+构建结果位于 `dist/gmha-V0.4.0-linux-amd64.tar.gz`，并同时生成 SHA-256 校验文件。
 完整包默认内置同版本的 Manager x86_64、Agent x86_64 与 Agent ARM64 安装包及
 制品索引；控制台会把仓库中的最高版本自动作为默认目标。
+
+在 macOS 上构建同时支持 Apple Silicon 与 Intel 的安装包：
+
+```bash
+./scripts/build-macos-release.sh V0.4.0
+```
+
+构建结果为 `dist/gmha-V0.4.0-macos-universal.pkg`，另提供可直接解压的 `.app.zip`
+和对应 SHA-256 文件。macOS 版本用于运行 Manager 与控制台，受管数据库服务器仍需
+使用受支持的 Linux/systemd 环境；详细安装说明见 `packaging/README-macos.md`。
 
 ## 数据库配置
 
@@ -504,6 +548,12 @@ sequenceDiagram
 
 ### 5.4 自动恢复流程
 
+Manager 分别检查 gRPC 心跳和 WebSocket 任务连接。新版 Agent 接入时先完成双向探测，之后每 10 秒探测一次，30 秒无回应即断开。Agent 在连接失败后等待 3 秒重试。心跳仍在时，连续 3 次采样检测到任务通道断开会触发独立告警，通道恢复后自动解除。旧版 Agent 保留原连接方式。
+
+自动监听模式（`auto:9100`，管理页面绑定回环地址）下，Manager 每 5 秒核对到各机器的监听地址。地址变化时向 Agent 的 UDP 19101 端口发送签名通知。若 Mac 无法主动发包，配置了 `manager_route_name` 的 Agent 启动时会查询 Mac 的 `.local` 名称，持续收不到任务探测时每 30 秒重试。此方式需要同一局域网内的 mDNS（UDP 5353）可达。
+
+Agent 对发现的候选地址发起随机挑战，用安装时下发的 `manager_route_public_key` 核验签名和机器 ID，并检查 gRPC 端口。验证成功后才原子更新单个内网 IPv4 的 HTTP 和 gRPC 配置。显式域名、HTTPS 和多地址列表不参与自动发现。迁移 Manager 时请安全保留状态目录中的 `manager-route.seed`，丢失后需通过可信安装渠道重新下发公钥。
+
 ```mermaid
 sequenceDiagram
     participant R as RecoveryService
@@ -512,7 +562,7 @@ sequenceDiagram
     participant DB as SQLite
 
     loop 每 10 秒
-        R->>DB: 扫描离线 Agent
+        R->>DB: 扫描离线 Agent 及任务通道断开超过 1 分钟的机器
         R->>R: 检查冷却抑制
         R->>DB: 创建恢复任务
         R->>SSH: 检查 Agent 服务状态
@@ -525,9 +575,9 @@ sequenceDiagram
         end
 
         R->>DB: 更新状态 (waiting_heartbeat)
-        R->>R: 等待心跳恢复
+        R->>R: 等待新心跳和任务通道恢复
 
-        alt 心跳恢复
+        alt 两条通道均已恢复
             R->>DB: 标记成功 (succeeded)
         else 超时未恢复
             R->>DB: 标记失败 (failed)
@@ -749,6 +799,26 @@ stateDiagram-v2
 ```
 
 ---
+
+### 隔离故障演练
+
+在安装了 Go 和 Docker 且已有对应官方 MySQL 镜像的开发机上运行。脚本创建内部网络和六个一次性数据库容器，仅对其中两个测试主库执行强制停止。退出时清理容器、匿名卷和网络。
+
+```bash
+MYSQL_IMAGE=mysql:8.0 bash scripts/ha-drill.sh
+MYSQL_IMAGE=mysql:8.4 bash scripts/ha-drill.sh
+```
+
+演练直接调用 Manager 的巡检、告警和切换代码，使用内存仓库记录事件。它不会向线上告警中心发送演练事件。计时从请求停机开始，到测试观察到可写节点结束，不包含线上巡检等待、Router、VIP 和业务重连时间。
+
+- MGR 依赖剩余多数成员选主，验证旧主自动回组、唯一写节点、故障前后行校验和 GTID。
+- 一主多从预先为旧主配置下次启动时的持久隔离。测试暂停一个从库的 SQL 线程，确认在旧主不可达、回放未完成时均拒绝提升。回放完成后检验重新指向、写入与告警解除。
+
+### 异步复制切换范围
+
+Manager 通过集群告警报告主库不可达、离线或只读。后台自动提升需要显式设置环境变量 `GMHA_FENCED_FAILOVER_CLUSTER` 为目标集群 ID，并启用该集群的自动切换和 `safe-wait-replay-auto` 策略。演练仅在测试进程中设置此变量。
+
+当前支持至少三台、无 VIP、无延迟或复制过滤、使用管理账号复制的单层 GTID 主从拓扑。旧主必须已由独立流程隔离，能通过管理连接验证持久化和运行时的 `offline_mode`、`super_read_only` 以及最终 GTID。旧主持续不可达时保持告警并停止提升。切换前需确认各从库与旧主 GTID 相等，候选优先级大于零。切换过程中若复制源变更失败，应先核对各实例读写状态和实际复制源，再恢复操作，避免并发手动提升。
 
 ## 10. 部署架构
 

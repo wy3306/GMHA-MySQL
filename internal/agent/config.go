@@ -14,17 +14,18 @@ import (
 
 // Config 是代理进程的配置结构体，包含代理标识、管理端地址、心跳间隔等运行参数。
 type Config struct {
-	AgentID           string
-	MachineID         string
-	MachineIP         string
-	InstallDir        string
-	ManagerMode       string
-	ManagerHTTPAddr   string
-	ManagerGRPCAddr   string
-	ManagerHTTPAddrs  []string
-	ManagerGRPCAddrs  []string
-	HeartbeatInterval time.Duration
-	Token             string
+	configPath, routeKey, routeName string
+	AgentID                         string
+	MachineID                       string
+	MachineIP                       string
+	InstallDir                      string
+	ManagerMode                     string
+	ManagerHTTPAddr                 string
+	ManagerGRPCAddr                 string
+	ManagerHTTPAddrs                []string
+	ManagerGRPCAddrs                []string
+	HeartbeatInterval               time.Duration
+	Token                           string
 }
 
 // LoadConfig 从指定路径加载代理配置文件，解析 key:value 格式的配置项并返回 Config 结构体。
@@ -35,7 +36,7 @@ func LoadConfig(path string) (Config, error) {
 	}
 	defer file.Close()
 
-	cfg := Config{
+	cfg := Config{configPath: path,
 		ManagerMode:       "grpc",
 		HeartbeatInterval: 5 * time.Second,
 	}
@@ -76,6 +77,10 @@ func LoadConfig(path string) (Config, error) {
 				}
 			}
 			cfg.HeartbeatInterval = d
+		case "manager_route_name":
+			cfg.routeName = value
+		case "manager_route_public_key":
+			cfg.routeKey = value
 		case "token":
 			cfg.Token = value
 		}

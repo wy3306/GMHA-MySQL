@@ -278,8 +278,9 @@ func (h *AlertHandler) metrics(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	catalog := dynamicdomain.BuildPerformanceMetricCatalog()
+	catalog := append(dynamicdomain.BuildPerformanceMetricCatalog(), app.TopologyAlertMetrics()...)
 	catalog = append(catalog,
+		dynamicdomain.PerformanceMetricDefinition{Name: "agent_task_channel_alive", DisplayName: "Agent WebSocket 任务通道", Scope: "agent", Category: "health", Unit: "0/1", ValueKind: "state", Aggregation: "min", IntervalSeconds: 5, Available: true, Description: "0 表示任务通道断开，1 表示已连接。请检查 manager_http_addr 和 WebSocket 端口"},
 		dynamicdomain.PerformanceMetricDefinition{Name: "agent_heartbeat_alive", DisplayName: "Agent 心跳存活", Scope: "agent", Category: "health", Unit: "0/1", ValueKind: "state", Aggregation: "min", IntervalSeconds: 5, Available: true, Description: "1 表示心跳正常，0 表示心跳中断"},
 		dynamicdomain.PerformanceMetricDefinition{Name: "agent_overall_health", DisplayName: "Agent 整体健康", Scope: "agent", Category: "health", Unit: "0/1", ValueKind: "state", Aggregation: "max", IntervalSeconds: 5, Available: true, Description: "0 表示健康，1 表示存在异常健康检查"},
 		dynamicdomain.PerformanceMetricDefinition{Name: "agent_health_check_failed", DisplayName: "Agent 健康检查失败", Scope: "agent", Category: "health", Unit: "0/1", ValueKind: "state", Aggregation: "max", IntervalSeconds: 5, Available: true, Description: "按 check_name 标签区分具体健康检查"},

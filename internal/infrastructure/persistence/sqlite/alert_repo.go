@@ -315,9 +315,31 @@ func (r *AlertRepository) GetEvaluationState(ctx context.Context, fp string) (al
 	x.LastSampleAt, x.UpdatedAt = parseAlertTime(sampled), parseAlertTime(updated)
 	return x, true, nil
 }
+
+const upsertEvaluation = `insert into alert_evaluation_state(fingerprint,rule_id,consecutive,last_value,last_sample_at,updated_at) values(?,?,?,?,?,?) on conflict(fingerprint) do update set consecutive=excluded.consecutive,last_value=excluded.last_value,last_sample_at=excluded.last_sample_at,updated_at=excluded.updated_at`
+
 func (r *AlertRepository) SaveEvaluationState(ctx context.Context, x alertdomain.EvaluationState) error {
-	_, err := r.db.ExecContext(ctx, `insert into alert_evaluation_state(fingerprint,rule_id,consecutive,last_value,last_sample_at,updated_at) values(?,?,?,?,?,?) on conflict(fingerprint) do update set consecutive=excluded.consecutive,last_value=excluded.last_value,last_sample_at=excluded.last_sample_at,updated_at=excluded.updated_at`, x.Fingerprint, x.RuleID, x.Consecutive, x.LastValue, formatAlertTimeValue(x.LastSampleAt), x.UpdatedAt.Format(time.RFC3339Nano))
+	_, err := r.db.ExecContext(ctx, upsertEvaluation, x.Fingerprint, x.RuleID, x.Consecutive, x.LastValue, formatAlertTimeValue(x.LastSampleAt), x.UpdatedAt.Format(time.RFC3339Nano))
 	return err
+}
+
+// Batch only steady normal observations. Changes to firing counters, recoveries
+// and restart detection are committed immediately by SaveEvaluationState.
+func (r *AlertRepository) SaveNormalEvaluations(ctx context.Context, states map[string]alertdomain.EvaluationState) error {
+	if len(states) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, x := range states {
+		if _, err = tx.ExecContext(ctx, upsertEvaluation, x.Fingerprint, x.RuleID, x.Consecutive, x.LastValue, formatAlertTimeValue(x.LastSampleAt), x.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (r *AlertRepository) ClassifyMySQLRestart(ctx context.Context, machineID string, port int, bootAt, observedAt time.Time) (alertdomain.MySQLRestartClassification, error) {

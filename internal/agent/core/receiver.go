@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"gmha/internal/mysql"
 	"log"
 	"net/url"
 	"strings"
@@ -14,10 +15,14 @@ import (
 
 // Receiver 是 WebSocket 任务接收器，通过 WebSocket 长连接从管理端接收任务并交给分发器处理。
 type Receiver struct {
+	InstallDir       string
+	probes           chan struct{}
 	managerHTTPAddrs []string
 	agentID          string
 	machineID        string
 	dispatcher       *Dispatcher
+	OnProbe          func()
+	TaskContext      context.Context
 }
 
 // NewReceiver 创建一个新的任务接收器实例。
@@ -28,7 +33,7 @@ func NewReceiver(managerHTTPAddr, agentID, machineID string, dispatcher *Dispatc
 			addrs = append(addrs, addr)
 		}
 	}
-	return &Receiver{
+	return &Receiver{probes: make(chan struct{}, 4),
 		managerHTTPAddrs: addrs,
 		agentID:          agentID,
 		machineID:        machineID,
@@ -63,13 +68,19 @@ func (r *Receiver) runOnce(ctx context.Context, managerHTTPAddr string) error {
 	capabilities := append(
 		r.dispatcher.Types(),
 		taskdomain.CapabilityMySQLDefaultsFile,
-		taskdomain.CapabilityTaskStepResumeV1,
+		taskdomain.CapabilityTaskStepResumeV1, taskdomain.CapabilityTaskPing, mysql.DiagnosticProbe,
 	)
 	wsURL, err := buildTaskWSURL(managerHTTPAddr, r.agentID, r.machineID, capabilities)
 	if err != nil {
 		return err
 	}
-	conn, err := websocket.Dial(wsURL, "", managerHTTPAddr)
+	config, err := websocket.NewConfig(wsURL, managerHTTPAddr)
+	if err != nil {
+		return err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	conn, err := config.DialContext(dialCtx)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -84,9 +95,28 @@ func (r *Receiver) runOnce(ctx context.Context, managerHTTPAddr string) error {
 		if err := websocket.JSON.Receive(conn, &envelope); err != nil {
 			return err
 		}
+		if envelope.Kind == mysql.DiagnosticProbe {
+			go r.handleDiagnostic(ctx, envelope.Task, reporter)
+			continue
+		}
+		if envelope.Kind == "agent_ping" {
+			if r.OnProbe != nil {
+				r.OnProbe()
+			}
+			// Older Managers do not send probes. Only enforce the deadline after negotiation.
+			conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			if err := reporter.Report(taskdomain.ReportEnvelope{Kind: "agent_pong"}); err != nil {
+				return err
+			}
+			continue
+		}
 		// 任务中的本地资源下载必须跟随当前实际可用的 Manager 连接。
 		// Agent 可能配置了多个地址并从备用地址连接成功，不能继续固定使用首地址。
-		dispatchCtx := WithManagerHTTPAddr(ctx, managerHTTPAddr)
+		taskCtx := ctx
+		if r.TaskContext != nil {
+			taskCtx = r.TaskContext
+		}
+		dispatchCtx := WithManagerHTTPAddr(taskCtx, managerHTTPAddr)
 		go r.dispatcher.Dispatch(dispatchCtx, envelope, reporter)
 	}
 }

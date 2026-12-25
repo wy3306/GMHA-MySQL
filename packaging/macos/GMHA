@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+CONTENTS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SOURCE_RUNTIME="$CONTENTS_DIR/Resources/runtime"
+USER_ROOT="$HOME/Library/Application Support/GMHA"
+USER_RUNTIME="$USER_ROOT/runtime"
+
+mkdir -p "$USER_ROOT/data" "$USER_ROOT/logs" "$USER_ROOT/state" "$USER_RUNTIME"
+ditto "$SOURCE_RUNTIME" "$USER_RUNTIME"
+
+export GMHA_STATE_DIR="$USER_ROOT/state"
+
+exec "$USER_RUNTIME/gmha-web" \
+  --listen "${GMHA_LAUNCHER_LISTEN:-127.0.0.1:8079}" \
+  --manager-url "${GMHA_MANAGER_URL:-http://127.0.0.1:8080}" \
+  --manager-listen "${GMHA_MANAGER_LISTEN:-127.0.0.1:8080}" \
+  --manager-grpc-listen "${GMHA_MANAGER_GRPC_LISTEN:-127.0.0.1:9100}" \
+  --manager-pubkey "${GMHA_MANAGER_PUBKEY:-}" \
+  --manager-binary "$USER_RUNTIME/gmha" \
+  --db "$USER_ROOT/data/manager.db" \
+  --agent-binary "$USER_RUNTIME/bin/agentd-linux-amd64" \
+  --log "$USER_ROOT/logs/manager.log" \
+  "$@"

@@ -233,6 +233,7 @@ export const apiEndpoints = [
   endpoint('Manager 与升级', 'PUT', '/manager/config', '保存 Manager 配置', { body: { listen_http: ':8080', listen_grpc: ':9100', manager_http_addr: 'http://10.0.0.10:8080', manager_grpc_addr: '10.0.0.10:9100', database_driver: 'mysql', database_host: '10.0.0.20', database_port: 3306, database_name: 'gmha', database_username: 'gmha', database_password: '请替换', test_token: 'database-test-token', agent_binary_path: './bin/agentd' }, response: { listen_http: ':8080', listen_grpc: ':9100', database_driver: 'mysql', database_host: '10.0.0.20', database_password_set: true }, note: '数据库发生变化时必须携带十分钟内检测成功返回的 test_token；密码和 DSN 不会回显。' }),
   endpoint('Manager 与升级', 'POST', '/manager/database/test', '测试 Manager 数据库连接', { body: { database_driver: 'mysql', database_host: '10.0.0.20', database_port: 3306, database_name: 'gmha', database_username: 'gmha', database_password: '请替换' }, response: { ok: true, message: '数据库连接成功，可以保存配置', test_token: 'database-test-token', driver: 'mysql', address: '10.0.0.20:3306/gmha' } }),
   endpoint('Manager 与升级', 'GET', '/manager/database/wal', '读取 Manager SQLite WAL 占用', { response: { supported: true, driver: 'sqlite', journal_mode: 'wal', database_path: '/opt/gmha/data/manager.db', database_bytes: 6157848576, wal_bytes: 14910312, shm_bytes: 32768, updated_at: '2026-08-04T08:00:00Z' }, note: '返回当前运行实例的主库、WAL 和 SHM 物理文件大小。MySQL、PostgreSQL、内存 SQLite 或非 WAL 模式会返回 supported=false 和原因。' }),
+  endpoint('Manager 与升级', 'PUT', '/manager/database/wal', '设置 SQLite WAL 自动回收阈值', { body: { limit_bytes: 268435456 }, response: { limit_bytes: 268435456 }, note: '0 表示尽快清零，-1 表示无限制。其他值按 GET 返回的 limits_mb 档位乘以 1048576。长事务可能延迟回收。' }),
   endpoint('Manager 与升级', 'POST', '/manager/database/wal', '一键清理 Manager SQLite WAL', { body: { confirm: true }, response: { completed: true, busy: 0, log_frames: 0, checkpointed_frames: 0, released_bytes: 111847761800, before: { wal_bytes: 111862672112 }, after: { wal_bytes: 14910312 }, message: 'SQLite WAL checkpoint 已完成，日志文件已尝试截断' }, note: '接口不会直接删除 WAL 文件，而是在当前数据库连接上执行 wal_checkpoint(TRUNCATE)。confirm 必须为 true；若活跃读取事务阻塞 checkpoint，completed=false，应结束长事务后重试。' }),
   endpoint('Manager 与升级', 'POST', '/manager/start', '启动 Manager Runtime', { body: { config: { listen_http: ':8080', listen_grpc: ':9100' } }, response: { running: true, pid: 1234, config: {} } }),
   endpoint('Manager 与升级', 'POST', '/manager/restart', '重启 Manager Runtime', { body: { config: { listen_http: ':8080', listen_grpc: ':9100' } }, response: { running: true, pid: 1235, config: {} } }),
@@ -246,10 +247,12 @@ export const apiEndpoints = [
   endpoint('Manager 与升级', 'POST', '/manager/ha/vip/switch', '切换 Manager VIP', { body: { target_node_id: 'manager-02', interface: 'eth0' }, response: { target_node_id: 'manager-02', switched: true } }),
   endpoint('Manager 与升级', 'GET', '/manager/ha/bootstrap/config?token={bootstrap_token}', '下载 Manager 高可用引导配置', { contentType: 'text/plain', response: 'GMHA_MANAGER_...', note: '仅供一次性引导任务使用，需要短期令牌。' }),
   endpoint('Manager 与升级', 'GET', '/manager/ha/bootstrap/binary?token={bootstrap_token}', '下载 Manager 高可用引导二进制', { contentType: 'application/octet-stream', response: '二进制文件', note: '仅供一次性引导任务使用，需要短期令牌。' }),
+  endpoint('Manager 与升级', 'POST', '/upgrades/release', '查询在线版本、设置更新源或下载制品', { body: { action: 'check' }, response: { server: 'http://47.106.187.138:9188', push: true, catalog: { items: [] } }, note: 'check 立即查询。configure 携带 server 保存地址，留空恢复默认。download 携带清单中的 name 下载并校验，返回本地制品，确认安装仍使用对应组件的升级接口。' }),
   endpoint('Manager 与升级', 'GET', '/upgrades/overview', '查询升级概览', { response: { manager_version: 'V1.2.0', manager_latest_version: 'V1.3.0', agent_running_latest_version: 'V1.2.1', agent_latest_version: 'V1.3.0', agent_total: 3, agent_versions: [], manager_packages: [], agent_packages: [], storage: {} } }),
   endpoint('Manager 与升级', 'GET', '/upgrades/jobs', '查询组件升级记录', { response: { items: [] } }),
   endpoint('Manager 与升级', 'GET', '/upgrades/{job_id}', '查询升级任务', { response: { id: 'upgrade-01', component: 'agent', status: 'running', current_version: 'v1.2.0', target_version: 'v1.3.0' } }),
-  endpoint('Manager 与升级', 'POST', '/upgrades/agent', '批量升级 Agent', { status: 202, body: { package_name: 'gmha-agent-v1.3.0-linux-amd64', targets: ['10.0.0.11', '10.0.0.12'] }, response: { id: 'upgrade-01', component: 'agent', status: 'pending' } }),
+  endpoint('Manager 与升级', 'POST', '/upgrades/agent', '批量升级或单机降级 Agent', { status: 202, note:'单机降级只允许一个 targets 地址，并需同时提供 confirm_downgrade_from 和 confirm_downgrade_to 确认当前和目标版本（含 V 前缀）。', body: { package_name: 'gmha-agent-v1.3.0-linux-amd64', targets: ['10.0.0.11', '10.0.0.12'] }, response: { id: 'upgrade-01', component: 'agent', status: 'pending' } }),
+  endpoint('版本升级', 'POST', '/upgrades/agent/default', '设置新机器默认 Agent 安装包', { body: { arch:'x86_64',package_name:'gmha-agent-V0.3.4-linux-amd64.bin' },response:{ok:true},note:'按架构固定，传入空包名可恢复同架构本地最高版本。不会自动变更已安装的机器。' }),
   endpoint('版本升级', 'POST', '/upgrades/agent/build', '构建并发布新版本 Agent', { response: { component: 'agent-build', status: 'pending' } }),
   endpoint('Manager 与升级', 'POST', '/upgrades/manager', '升级 Manager', { status: 202, body: { package_name: 'gmha-manager-v1.3.0-linux-amd64' }, response: { id: 'upgrade-02', component: 'manager', status: 'pending' } }),
   endpoint('Manager 与升级', 'POST', '/upgrades/manager/rebuild', '重编译、安装并重启 Manager 内核', { status: 202, body: { source_dir: '/opt/gmha-src', confirmation: 'REBUILD' }, response: { id: 'upgrade-rebuild-01', component: 'manager-build', status: 'pending' }, note: '服务端从指定本地源码目录执行 Go 编译；候选自检通过后备份、原子替换并重启。' }),
@@ -466,7 +469,7 @@ export const manualModules = [
     scope: '平台运维',
     summary: '集中管理 MySQL、工具、Manager 与 Agent 制品，校验完整性并执行受控升级。',
     steps: ['使用内置目录下载或手工上传制品', '核对架构、版本和 SHA256', '先升级少量 Agent 验证', 'Manager 升级前确认回退文件和维护窗口'],
-    principle: '制品仓库是任务执行的唯一软件来源；升级服务比较语义版本并拒绝相同版本或降级。',
+    principle: 'Agent 管理页支持上传本地包，并按 CPU 架构指定新机默认版本。现有机器单独变更，批量操作只允许升级。降级需要逐台确认，旧版可能无法使用 SQL 诊断和自动回连。',
     implementation: 'PackageService 管理分类目录、元数据和校验；UpgradeService 负责备份、原子替换、重启健康检查和失败回滚。',
     caution: '不要修改已经验证的文件；变更存储路径前确保 Manager 进程具备读写权限。'
   },
@@ -574,6 +577,7 @@ const jsFor = item => {
 
 export const UserManual = {
   name: 'UserManual',
+  props: { canNavigate: { type: Function, required: true } },
   emits: ['navigate'],
   setup(_, { emit }) {
     const keyword = ref('')
@@ -602,7 +606,7 @@ export const UserManual = {
     <div class="docs-page manual-page">
       <section class="docs-hero">
         <div><span>GMHA USER GUIDE · CONTROL PLANE</span><h2>从第一次纳管，到稳定运行</h2><p>面向 DBA 与平台运维的完整使用手册。每个模块都说明操作路径、系统原理、实现边界和生产注意事项。</p>
-          <div class="docs-hero-actions"><button type="button" class="primary" @click="emit('navigate','machines')">开始纳管机器</button><button type="button" class="secondary" @click="emit('navigate','api-docs')">查看 API 文档</button></div>
+          <div class="docs-hero-actions"><button v-if="canNavigate('machines')" type="button" class="primary" @click="emit('navigate','machines')">开始纳管机器</button><button type="button" class="secondary" @click="emit('navigate','api-docs')">查看 API 文档</button></div>
         </div>
         <dl><div><dt>{{ filteredModules.length }}</dt><dd>功能主题</dd></div><div><dt>5</dt><dd>核心层次</dd></div><div><dt>100%</dt><dd>任务可追踪</dd></div></dl>
       </section>
@@ -645,7 +649,7 @@ export const UserManual = {
               <div class="manual-overview">
                 <section><span>PRINCIPLE</span><h4>核心原理</h4><p>{{ item.principle }}</p></section>
                 <section><span>IMPLEMENTATION</span><h4>当前实现</h4><p>{{ item.implementation }}</p></section>
-                <aside><b>生产注意</b><p>{{ item.caution }}</p><button v-if="['overview','machines','agents','clusters','automation','mysql','alerts','ai-automation','packages','tasks','manager','manager-ha'].includes(item.id)" type="button" @click="emit('navigate',item.id==='manager-ha' ? 'manager' : item.id)">进入功能模块 →</button></aside>
+                <aside><b>生产注意</b><p>{{ item.caution }}</p><button v-if="canNavigate(item.id === 'manager-ha' ? 'manager' : item.id)" type="button" @click="emit('navigate',item.id==='manager-ha' ? 'manager' : item.id)">进入功能模块 →</button></aside>
               </div>
 
               <section class="manual-flow">

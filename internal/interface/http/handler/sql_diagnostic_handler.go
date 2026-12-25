@@ -98,7 +98,7 @@ func (h *SQLDiagnosticHandler) HandleCurrent(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	if err != nil && !hasReachableInstance {
-		writeError(w, http.StatusBadGateway, err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "diagnostics": result})
 		return
 	}
 	writeJSON(w, http.StatusOK, result)

@@ -32,6 +32,7 @@ type TaskConnection interface {
 // TaskService 是任务管理服务，负责任务的创建、下发、状态跟踪、报告处理，
 // 以及批量 MySQL 安装/卸载等集群级操作。通过 WebSocket 与 Agent 通信。
 type TaskService struct {
+	diagnostics    map[string]diagnosticWait
 	repo           taskdomain.Repository
 	createExec     *taskusecase.CreateExecTaskUsecase
 	createCollect  *taskusecase.CreateCollectMachineInfoUsecase
@@ -385,6 +386,13 @@ func (s *TaskService) aggregateParentTask(ctx context.Context, parent taskdomain
 	children, err := repo.ListChildTasks(ctx, parent.ID)
 	if err != nil || len(children) == 0 {
 		return parent, children, err
+	}
+	return aggregateTaskChildren(parent, children)
+}
+
+func aggregateTaskChildren(parent taskdomain.Task, children []taskdomain.Task) (taskdomain.Task, []taskdomain.Task, error) {
+	if len(children) == 0 {
+		return parent, nil, nil
 	}
 	// Manager-driven workflows own their state machine and step progress. Their
 	// Agent children are displayed hierarchically, but must not complete the
@@ -953,7 +961,7 @@ func (s *TaskService) MachineCapability(machineID, capability string) (bool, str
 		agentID = "agent-" + machineID
 	}
 	if _, online := s.agents[agentID]; !online {
-		return false, "Agent 未连接任务通道"
+		return false, "Agent 未连接任务通道，心跳在线也无法执行操作。请核对 manager_http_addr 和 WebSocket 端口，或到 Agent 管理手动拉起"
 	}
 	if !s.agentCaps[agentID][capability] {
 		if capability == taskdomain.CapabilityTaskStepResumeV1 {
@@ -975,7 +983,7 @@ func (s *TaskService) MachineAgentReady(machineID string) (bool, string) {
 		agentID = "agent-" + machineID
 	}
 	if _, online := s.agents[agentID]; !online {
-		return false, "Agent 未连接任务通道"
+		return false, "Agent 未连接任务通道，心跳在线也无法执行操作。请核对 manager_http_addr 和 WebSocket 端口，或到 Agent 管理手动拉起"
 	}
 	return true, ""
 }
@@ -2334,6 +2342,33 @@ func (s *TaskService) ListTasks(ctx context.Context, limit int) ([]taskdomain.Ta
 	return items, nil
 }
 
+func (s *TaskService) TaskStats(ctx context.Context) (map[string]int, error) {
+	counts := map[taskdomain.Status]int{}
+	if repo, ok := s.repo.(interface {
+		TaskStatusCounts(context.Context) (map[taskdomain.Status]int, error)
+	}); ok {
+		var err error
+		counts, err = repo.TaskStatusCounts(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		for _, status := range []taskdomain.Status{taskdomain.StatusPending, taskdomain.StatusSent, taskdomain.StatusRunning, taskdomain.StatusSuccess, taskdomain.StatusFailed, taskdomain.StatusSkipped} {
+			page, err := s.ListTaskPage(ctx, TaskListQuery{Limit: 1, Statuses: []taskdomain.Status{status}})
+			if err != nil {
+				return nil, err
+			}
+			counts[status] = page.Total
+		}
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	executing := counts[taskdomain.StatusSent] + counts[taskdomain.StatusRunning]
+	return map[string]int{"all": total, "pending": counts[taskdomain.StatusPending], "executing": executing, "running": executing + counts[taskdomain.StatusPending], "success": counts[taskdomain.StatusSuccess], "failed": counts[taskdomain.StatusFailed], "skipped": counts[taskdomain.StatusSkipped]}, nil
+}
+
 func (s *TaskService) ListTaskPage(ctx context.Context, query TaskListQuery) (TaskListPage, error) {
 	if query.Limit <= 0 {
 		query.Limit = 50
@@ -2345,14 +2380,68 @@ func (s *TaskService) ListTaskPage(ctx context.Context, query TaskListQuery) (Ta
 		query.Offset = 0
 	}
 	if repo, ok := s.repo.(taskPageRepository); ok {
+		machines := map[string]machinedomain.Machine{}
+		if s.machines != nil && strings.TrimSpace(query.Keyword) != "" {
+			list, err := s.machines.List(ctx)
+			if err != nil {
+				return TaskListPage{}, err
+			}
+			keyword := strings.ToLower(strings.TrimSpace(query.Keyword))
+			for _, m := range list {
+				machines[m.ID] = m
+				if keyword != "" && strings.Contains(strings.ToLower(m.Name+" "+m.IP+" "+m.Cluster), keyword) {
+					query.MatchingMachines = append(query.MatchingMachines, m.ID)
+				}
+			}
+		}
 		items, total, err := repo.ListTaskPage(ctx, query)
 		if err != nil {
 			return TaskListPage{}, err
 		}
-		for i := range items {
-			if aggregated, _, aggregateErr := s.aggregateParentTask(ctx, items[i]); aggregateErr == nil {
-				items[i] = aggregated
+		if s.machines != nil && strings.TrimSpace(query.Keyword) == "" && len(items) > 0 {
+			var list []machinedomain.Machine
+			if targets, ok := s.machines.(interface {
+				ListTaskTargets(context.Context, []string) ([]machinedomain.Machine, error)
+			}); ok {
+				ids := make([]string, len(items))
+				for k := range items {
+					ids[k] = items[k].MachineID
+				}
+				list, err = targets.ListTaskTargets(ctx, ids)
+			} else {
+				list, err = s.machines.List(ctx)
 			}
+			if err != nil {
+				return TaskListPage{}, err
+			}
+			for _, m := range list {
+				machines[m.ID] = m
+			}
+		}
+		var children map[string][]taskdomain.Task
+		if batch, ok := s.repo.(interface {
+			TaskPageChildren(context.Context, []string) (map[string][]taskdomain.Task, error)
+		}); ok {
+			ids := make([]string, len(items))
+			for i := range items {
+				ids[i] = items[i].ID
+			}
+			children, err = batch.TaskPageChildren(ctx, ids)
+			if err != nil {
+				return TaskListPage{}, err
+			}
+		}
+		for i := range items {
+			if children != nil {
+				items[i], _, err = aggregateTaskChildren(items[i], children[items[i].ID])
+			} else {
+				items[i], _, err = s.aggregateParentTask(ctx, items[i])
+			}
+			if err != nil {
+				return TaskListPage{}, err
+			}
+			m := machines[items[i].MachineID]
+			items[i].MachineName, items[i].MachineIP, items[i].Cluster = m.Name, m.IP, m.Cluster
 			items[i] = taskForDisplay(items[i])
 		}
 		return TaskListPage{Items: items, Total: total, Page: query.Offset/query.Limit + 1, Size: query.Limit}, nil
@@ -2604,9 +2693,8 @@ func (s *TaskService) GetTaskDetail(ctx context.Context, taskID string) (TaskDet
 			detail.ChildDetails = append(detail.ChildDetails, childDetail)
 		}
 		if len(children) > 0 {
-			if aggregated, _, aggregateErr := s.aggregateParentTask(ctx, task); aggregateErr == nil {
-				detail.Task = taskForDisplay(aggregated)
-			}
+			aggregated, _, _ := aggregateTaskChildren(task, children)
+			detail.Task = taskForDisplay(aggregated)
 		}
 		detail.Children = children
 	}

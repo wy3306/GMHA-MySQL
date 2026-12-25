@@ -28,3 +28,11 @@
 @media (max-width: 700px) {
   .inspection-history > header { align-items: flex-start; flex-direction: column; }
 }
+.database-inspection-page .inspection-search {display:flex;align-items:center;flex-wrap:wrap;gap:9px;padding:12px 18px;border-block:1px solid #e9edf5;background:#f9fbfe;color:#697994;font-size:12px}
+.database-inspection-page .inspection-search :is(input,select){width:auto;min-width:0;max-width:100%;background:white;color:#344966;border:1px solid #d6dfed;border-radius:7px;padding:6px 9px;height:34px;font-size:13px}
+.database-inspection-page .inspection-search input[type=search]{flex:1 1 210px}
+.database-inspection-page .inspection-search :focus-visible{outline:2px solid #496be4;outline-offset:1px}
+.database-inspection-page .inspection-history-table{max-height:480px}
+.database-inspection-page .inspection-history-table th{position:sticky;top:0;z-index:1}
+.database-inspection-page .inspection-history-table td:last-child{display:table-cell}
+.database-inspection-page .inspection-history-table td:last-child a{margin-inline-start:12px}

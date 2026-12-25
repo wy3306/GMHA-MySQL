@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270" fill="none">
+  <defs>
+    <linearGradient id="front"><stop stop-color="#4064df"/><stop offset=".5" stop-color="#668dff"/><stop offset="1" stop-color="#2548c3"/></linearGradient>
+    <linearGradient id="top" x2="1" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#acccff"/></linearGradient>
+    <pattern id="grid" width="80" height="40" patternUnits="userSpaceOnUse"><path d="M0 20 40 0 80 20 40 40Z" stroke="#9bbdf8" opacity=".38"/></pattern>
+    <g id="base">
+      <path d="M-82 0v10L0 51l82-41V0" fill="#91b0fa"/>
+      <path d="M-82 0 0-41 82 0 0 41Z" fill="url(#top)" stroke="white" stroke-width="2"/>
+      <path d="M-70 0 0-35 70 0 0 35Z" stroke="#82aaff"/>
+    </g>
+    <g id="disk">
+      <path d="M-47-24V0a47 19 0 0 0 94 0v-24" fill="url(#front)" stroke="#b7ceff" stroke-width="2"/>
+      <ellipse cy="-24" rx="47" ry="19" fill="url(#top)" stroke="#fff" stroke-width="2"/>
+      <path d="M-32-2l14 4" stroke="#dcf8ff" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="32" cy="-2" r="3" fill="#68ffda"/>
+    </g>
+    <g id="node"><use href="#base"/><use href="#disk" y="-8"/><use href="#disk" y="-35"/><use href="#disk" y="-62"/></g>
+  </defs>
+  <path fill="url(#grid)" d="M0 0h480v270H0z"/>
+  <g stroke="#749bff" stroke-width="2" stroke-linejoin="round">
+    <path d="M0 100l120 60 120-60 120 60 120-60M100 180l140 70 140-70M0 220l120-60m240 0 120 60"/>
+    <path d="M40 40l80 40 60-30m120 0 60 30 80-40" stroke-dasharray="4 5"/>
+  </g>
+  <g fill="#527ff9" stroke="white" stroke-width="2"><circle cx="40" cy="120" r="5"/><circle cx="240" cy="250" r="6"/><circle cx="440" cy="200" r="5"/><circle cx="120" cy="80" r="4"/><circle cx="360" cy="80" r="4"/></g>
+  <use href="#node" x="240" y="116"/>
+  <use href="#node" transform="translate(108 192) scale(.8)"/>
+  <use href="#node" transform="translate(372 192) scale(.8)"/>
+  <path d="M240 156l34 12v22q0 25-34 41-34-16-34-41v-22Z" fill="#15b89f" stroke="white" stroke-width="4"/>
+  <path d="M225 191l10 10 19-22" stroke="white" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

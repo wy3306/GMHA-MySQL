@@ -40,12 +40,14 @@ type SQLDiagnosticRepository interface {
 }
 
 type SQLDiagnosticService struct {
-	repo      SQLDiagnosticRepository
-	instances MySQLInstanceRepository
-	machines  machinedomain.Repository
-	presets   MySQLAccountPresetRepository
-	client    mysqlapp.DiagnosticClient
-	explainer mysqlapp.ExecutionPlanExplainer
+	tasks          *TaskService
+	compactDigests bool
+	repo           SQLDiagnosticRepository
+	instances      MySQLInstanceRepository
+	machines       machinedomain.Repository
+	presets        MySQLAccountPresetRepository
+	client         mysqlapp.DiagnosticClient
+	explainer      mysqlapp.ExecutionPlanExplainer
 
 	configMu       sync.RWMutex
 	config         sqldomain.Config
@@ -315,17 +317,29 @@ func (s *SQLDiagnosticService) collectionLoop(ctx context.Context) {
 }
 
 func (s *SQLDiagnosticService) Current(ctx context.Context, cluster, machine string, port int) (SQLDiagnosticCurrentResult, error) {
-	result, err := s.collectAll(ctx, true)
+	result, err := s.collectScope(ctx, true, cluster, machine, port)
+	if err != nil && len(result.Statuses) == 0 {
+		return result, err
+	}
 	result.Items = filterCurrentSessions(result.Items, cluster, machine, port)
 	result.Statuses = filterInstanceStatuses(result.Statuses, cluster, machine, port)
 	result.Complete = true
 	result.Warnings = nil
 	for _, status := range result.Statuses {
+		if status.Status == "degraded" {
+			result.Complete = false
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%s:%d · %s", status.Instance.MachineIP, status.Instance.Port, status.LastError))
+			continue
+		}
 		if status.Status != "error" {
 			continue
 		}
 		result.Complete = false
-		result.Warnings = append(result.Warnings, fmt.Sprintf("%s:%d: %s", status.Instance.MachineIP, status.Instance.Port, status.LastError))
+		reason := status.LastError
+		if strings.Contains(reason, "no route to host") || strings.Contains(reason, "host is down") {
+			reason = "Manager 无法连接该地址，请检查本机局域网访问权限和路由（" + reason + "）"
+		}
+		result.Warnings = append(result.Warnings, fmt.Sprintf("%s %s:%d · %s", status.Instance.MachineName, status.Instance.MachineIP, status.Instance.Port, reason))
 	}
 	if len(result.Statuses) == 0 {
 		result.Complete = false
@@ -340,9 +354,19 @@ func (s *SQLDiagnosticService) Current(ctx context.Context, cluster, machine str
 }
 
 func (s *SQLDiagnosticService) collectAll(ctx context.Context, liveOnly bool) (SQLDiagnosticCurrentResult, error) {
-	targets, err := s.targets(ctx)
+	return s.collectScope(ctx, liveOnly, "", "", 0)
+}
+
+func (s *SQLDiagnosticService) collectScope(ctx context.Context, liveOnly bool, cluster, machine string, port int) (SQLDiagnosticCurrentResult, error) {
+	instances, err := s.targets(ctx)
 	if err != nil {
 		return SQLDiagnosticCurrentResult{}, err
+	}
+	targets := make([]sqldomain.Instance, 0, len(instances))
+	for _, inst := range instances {
+		if matchesInstance(inst, cluster, machine, port) {
+			targets = append(targets, inst)
+		}
 	}
 	readCredential, _, err := s.credentials(ctx)
 	if err != nil {
@@ -393,32 +417,40 @@ func (s *SQLDiagnosticService) collectAll(ctx context.Context, liveOnly bool) (S
 	})
 	result.Warnings = failures
 	if len(failures) > 0 {
-		return result, fmt.Errorf("%d/%d mysql instances failed diagnostic collection", len(failures), len(targets))
+		return result, fmt.Errorf("%d/%d 个 MySQL 实例采集失败", len(failures), len(targets))
 	}
 	return result, nil
 }
 
 func (s *SQLDiagnosticService) collectInstance(ctx context.Context, instance sqldomain.Instance, credential mysqlapp.DiagnosticCredential, liveOnly bool) ([]sqldomain.Session, sqldomain.InstanceStatus, error) {
-	status := sqldomain.InstanceStatus{Instance: instance, Status: "collecting", CollectionMode: collectionMode(liveOnly), LastAttemptAt: time.Now().UTC()}
-	db, err := s.client.Open(instance, credential)
-	if err != nil {
-		status = failedDiagnosticStatus(instance, err, status.CollectionMode)
-		_ = s.repo.SaveInstanceStatus(context.Background(), status)
-		return nil, status, err
-	}
-	defer db.Close()
-	if err := s.client.Ping(ctx, db); err != nil {
-		status = failedDiagnosticStatus(instance, err, status.CollectionMode)
-		_ = s.repo.SaveInstanceStatus(context.Background(), status)
-		return nil, status, err
-	}
+	status := sqldomain.InstanceStatus{Source: "manager", Instance: instance, Status: "collecting", CollectionMode: collectionMode(liveOnly), LastAttemptAt: time.Now().UTC()}
 	cfg := s.Config()
-	sessions, serverUnix, err := s.client.LiveSessions(ctx, db, instance, cfg)
+	q := mysqlapp.DiagnosticRequest{Instance: instance, LiveOnly: liveOnly, Config: cfg}
+	if !liveOnly {
+		q.Since = s.slowLogSince(instance, cfg)
+	}
+	var sample mysqlapp.DiagnosticSample
+	db, err := s.client.Open(instance, credential)
+	if err == nil {
+		defer db.Close()
+		err = s.client.Ping(ctx, db)
+		if err != nil && s.tasks != nil && ctx.Err() == nil {
+			direct := err
+			status.Source = "agent"
+			sample, err = s.tasks.diagnostic(ctx, q)
+			if err != nil {
+				err = fmt.Errorf("Manager 直连失败 (%v)，Agent 采集失败: %w", direct, err)
+			}
+		} else if err == nil {
+			sample, err = s.client.Sample(ctx, db, q)
+		}
+	}
 	if err != nil {
 		status = failedDiagnosticStatus(instance, err, status.CollectionMode)
 		_ = s.repo.SaveInstanceStatus(context.Background(), status)
 		return nil, status, err
 	}
+	sessions, serverUnix := sample.Sessions, sample.ServerUnix
 	observedAt := time.Now().UTC()
 	for index := range sessions {
 		sessions[index].FirstSeenAt = observedAt
@@ -433,44 +465,33 @@ func (s *SQLDiagnosticService) collectInstance(ctx context.Context, instance sql
 	if serverUnix > 0 {
 		status.ServerClockOffsetMS = unixFloatMillis(serverUnix) - observedAt.UnixMilli()
 	}
-	var degraded []string
-	caps, capsErr := s.client.Capabilities(ctx, db)
-	if capsErr != nil {
-		degraded = append(degraded, capsErr.Error())
-	} else {
-		if caps.ServerUnix > 0 {
-			status.ServerClockOffsetMS = unixFloatMillis(caps.ServerUnix) - time.Now().UTC().UnixMilli()
-		}
-		status.PerformanceSchemaAvailable = caps.PerformanceSchema
-		status.HistoryLongConsumerEnabled = caps.HistoryLong
-		status.DigestConsumerEnabled = caps.DigestStatements
-		status.SlowLogTableAvailable = caps.SlowLogTable
-		status.SlowLogThresholdMS = caps.SlowLogThresholdMS
-		status.SQLTextLimit = caps.SQLTextLimit
+	degraded := sample.Warnings
+	caps := sample.Capabilities
+	if caps.ServerUnix > 0 {
+		status.ServerClockOffsetMS = unixFloatMillis(caps.ServerUnix) - time.Now().UTC().UnixMilli()
 	}
-	if !liveOnly && capsErr == nil {
-		events, eventErr := s.client.StatementHistory(ctx, db, instance, caps, cfg)
-		if eventErr != nil {
-			degraded = append(degraded, "statement history: "+eventErr.Error())
-		}
-		if caps.SlowLogTable {
-			slowEvents, slowErr := s.client.SlowLogEvents(ctx, db, instance, caps, s.slowLogSince(instance, cfg), cfg)
-			if slowErr != nil {
-				degraded = append(degraded, "mysql.slow_log: "+slowErr.Error())
-			} else {
-				events = append(events, slowEvents...)
-				s.advanceSlowLogCursor(instance, slowEvents, cfg)
-			}
-		}
+	status.PerformanceSchemaAvailable = caps.PerformanceSchema
+	status.HistoryLongConsumerEnabled = caps.HistoryLong
+	status.DigestConsumerEnabled = caps.DigestStatements
+	status.SlowLogTableAvailable = caps.SlowLogTable
+	status.SlowLogThresholdMS = caps.SlowLogThresholdMS
+	status.SQLTextLimit = caps.SQLTextLimit
+	if !liveOnly {
+		events := append(sample.Events, sample.Slow...)
 		if len(events) > 0 {
 			if err := s.repo.SaveStatementEvents(ctx, events); err != nil {
 				degraded = append(degraded, "save statement history: "+err.Error())
+			} else if len(sample.Slow) > 0 {
+				s.advanceSlowLogCursor(instance, sample.Slow, cfg)
 			}
 		}
-		if snapshots, snapshotErr := s.client.DigestSnapshots(ctx, db, instance, caps, cfg); snapshotErr != nil {
-			degraded = append(degraded, "digest summary: "+snapshotErr.Error())
-		} else if changed := s.changedDigestSnapshots(snapshots, cfg); len(changed) > 0 {
+		if changed := s.changedDigestSnapshots(sample.Digests, cfg); len(changed) > 0 {
 			if err := s.repo.SaveDigestSnapshots(ctx, changed); err != nil {
+				s.stateMu.Lock()
+				for _, v := range changed {
+					delete(s.digests, v.Instance.Key()+":"+v.Digest)
+				}
+				s.stateMu.Unlock()
 				degraded = append(degraded, "save digest summary: "+err.Error())
 			}
 		}
@@ -505,6 +526,14 @@ func (s *SQLDiagnosticService) changedDigestSnapshots(items []sqldomain.DigestSn
 		changed := !exists || previous.BootID != current.BootID || previous.Count != current.Count ||
 			previous.TimerWaitMS != current.TimerWaitMS || previous.RowsExamined != current.RowsExamined ||
 			heartbeatDue
+		if s.compactDigests && exists {
+			// Compare with the last durable counter, including when activity goes idle.
+			boundary := current.BootID != previous.BootID || current.Count < previous.Count || current.TimerWaitMS < previous.TimerWaitMS || current.Errors != previous.Errors || current.Warnings != previous.Warnings
+			if !boundary && item.CollectedAt.Sub(previous.LastPersisted) < time.Minute {
+				continue
+			}
+			changed = changed || boundary || previous.LockTimeMS != current.LockTimeMS || previous.RowsAffected != current.RowsAffected || previous.RowsSent != current.RowsSent
+		}
 		if changed {
 			current.LastPersisted = item.CollectedAt
 			out = append(out, item)

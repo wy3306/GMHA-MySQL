@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -37,6 +39,25 @@ func (h *PackageHandler) HandlePackages(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		defer file.Close()
+		if strings.TrimSpace(r.FormValue("category")) == "gmha-agent" {
+			if header.Size > 128<<20 {
+				writeError(w, 400, errors.New("Agent 安装包不能超过 128 MiB"))
+				return
+			}
+			b, readErr := io.ReadAll(file)
+			if readErr != nil {
+				writeError(w, 400, readErr)
+				return
+			}
+			if err := app.ValidateAgentUpload(r.FormValue("arch"), r.FormValue("version"), header.Filename, b); err != nil {
+				writeError(w, 400, err)
+				return
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				writeError(w, 400, err)
+				return
+			}
+		}
 		item, err := h.service.SaveUploadWithMetadata(r.FormValue("category"), r.FormValue("arch"), header.Filename, r.FormValue("version"), r.FormValue("description"), file)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)

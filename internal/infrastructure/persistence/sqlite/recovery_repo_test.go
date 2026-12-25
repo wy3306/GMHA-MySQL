@@ -71,3 +71,59 @@ func TestRecoveryMigrationClosesInterruptedActiveState(t *testing.T) {
 		t.Fatalf("interrupted task was not closed: %+v err=%v", tasks, err)
 	}
 }
+
+func TestManualRecoveryTracksRealOutcome(t *testing.T) {
+	raw, err := sql.Open("sqlite", t.TempDir()+"/tasks.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	db := NewDB(raw, DialectSQLite)
+	repo := NewRecoveryRepository(db)
+	tasks := NewTaskRepository(db)
+	for _, migrate := range []func() error{repo.Migrate, tasks.Migrate, repo.TrackManualTasks} {
+		if err := migrate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	for _, outcome := range []string{"failed", "success", "interrupted"} {
+		task, err := repo.CreateTask(ctx, recoverydomain.Task{ID: "recovery-" + outcome, MachineID: "db", MachineIP: "192.0.2.4", Status: recoverydomain.StatusPending, Trigger: recoverydomain.TriggerManual})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(want string) {
+			t.Helper()
+			got, ok, err := tasks.GetTask(ctx, task.ID)
+			if err != nil || !ok || string(got.Status) != want || (got.FinishedAt == nil) != (want == "running") {
+				t.Fatalf("want %s, got %+v %v", want, got, err)
+			}
+		}
+		check("running")
+		task.Status = recoverydomain.StatusWaitingHeartbeat
+		if err := repo.UpdateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		check("running")
+		switch outcome {
+		case "failed":
+			task.Status = recoverydomain.StatusFailed
+			task.LastError = "no route to host"
+		case "success":
+			task.Status = recoverydomain.StatusSucceeded
+		case "interrupted":
+			if err := repo.Migrate(); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.TrackManualTasks(); err != nil {
+				t.Fatal(err)
+			}
+			check("failed")
+			continue
+		}
+		if err := repo.UpdateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		check(outcome)
+	}
+}

@@ -102,8 +102,8 @@ func (r *AgentRepository) List(ctx context.Context) ([]agentdomain.Agent, error)
 }
 
 func (r *AgentRepository) UpdateState(ctx context.Context, machineID string, state agentdomain.State, lastError string) error {
-	_, err := r.db.ExecContext(ctx, `update agents set state = ?, last_error = ?, updated_at = ? where machine_id = ?`,
-		string(state), lastError, time.Now().UTC().Format(time.RFC3339), machineID)
+	_, err := r.db.ExecContext(ctx, `update agents set state = ?, last_error = ?, updated_at = ? where machine_id = ? and (state <> ? or last_error <> ?)`,
+		string(state), lastError, time.Now().UTC().Format(time.RFC3339), machineID, string(state), lastError)
 	return err
 }
 

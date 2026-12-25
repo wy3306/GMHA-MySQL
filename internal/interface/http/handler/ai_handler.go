@@ -15,6 +15,8 @@ type AIHandler struct{ service *app.AIService }
 func NewAIHandler(service *app.AIService) *AIHandler { return &AIHandler{service: service} }
 
 func (h *AIHandler) Handle(w http.ResponseWriter, r *http.Request) {
+	user, ok := CurrentAccount(r.Context())
+	r = r.WithContext(app.WithAIReadPermissions(r.Context(), func(permission string) bool { return ok && app.HasPlatformPermission(user, permission) }))
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/ai"), "/")
 	switch path {
 	case "":
@@ -130,6 +132,7 @@ func (h *AIHandler) capabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	writeAI(w, map[string]any{
 		"api_version":       "v1",
+		"runtime":           h.service.AIRuntimeCapabilities(r.Context()),
 		"actions":           app.AIActionCatalog(),
 		"cluster_endpoints": app.ClusterAPICatalog(),
 		"intent_grounding": map[string]any{

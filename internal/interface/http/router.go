@@ -28,6 +28,8 @@ func NewRouter(core *app.App) http.Handler {
 	mysqlHandler := handler.NewMySQLHandler(core.MySQLService, core.HistogramService)
 	binlogAnalysisHandler := handler.NewBinlogAnalysisHandler(core.BinlogAnalysisService)
 	taskHandler := handler.NewTaskHandler(core.TaskService)
+	taskHandler.MySQL = core.MySQLService
+	taskHandler.HA = core.HAService
 	clusterUpgradeHandler := handler.NewClusterUpgradeHandler(core.ClusterUpgradeService)
 	packageHandler := handler.NewPackageHandler(core.PackageService)
 	dynamicHandler := handler.NewDynamicCollectHandler(core.HeartbeatService, core.AlertService)
@@ -69,9 +71,11 @@ func NewRouter(core *app.App) http.Handler {
 	mux.HandleFunc("/api/v1/manager/ha/vip/switch", managerHAHandler.HandleVIPSwitch)
 	mux.HandleFunc("/api/v1/manager/ha/bootstrap/config", managerHAHandler.HandleBootstrapConfig)
 	mux.HandleFunc("/api/v1/manager/ha/bootstrap/binary", managerHAHandler.HandleBootstrapBinary)
+	mux.HandleFunc("/api/v1/upgrades/release", upgradeHandler.HandleRelease)
 	mux.HandleFunc("/api/v1/upgrades/overview", upgradeHandler.HandleOverview)
 	mux.HandleFunc("/api/v1/upgrades/jobs", upgradeHandler.HandleJobs)
 	mux.HandleFunc("/api/v1/upgrades/agent", upgradeHandler.HandleAgent)
+	mux.HandleFunc("/api/v1/upgrades/agent/default", upgradeHandler.HandleAgentDefault)
 	mux.HandleFunc("/api/v1/upgrades/agent/build", upgradeHandler.HandleAgentBuild)
 	mux.HandleFunc("/api/v1/upgrades/manager", upgradeHandler.HandleManager)
 	mux.HandleFunc("/api/v1/upgrades/manager/rebuild", upgradeHandler.HandleManagerRebuild)
@@ -209,6 +213,13 @@ func ServeListener(ctx context.Context, core *app.App, lis net.Listener) error {
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go serveAgentHTTP(ctx, core, lis)
+	if core.UpgradeService != nil {
+		go core.UpgradeService.RunReleaseFeed(ctx)
+	}
+	if core.DatabaseMaintenance != nil {
+		go core.DatabaseMaintenance.RunWALMaintenance(ctx)
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

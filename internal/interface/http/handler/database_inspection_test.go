@@ -177,3 +177,26 @@ func assertZipEntries(t *testing.T, contents []byte, expected map[string]string)
 		}
 	}
 }
+
+func TestClusterInspectionScope(t *testing.T) {
+	req := clusterAutomationRequest{Clusters: []string{"demo"}, Operation: "database_deep_inspection", AllInstances: true}
+	if err := validateClusterAutomationRequest(req); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"port", "target", "clusters", "operation"} {
+		invalid := req
+		switch field {
+		case "port":
+			invalid.Port = 3306
+		case "target":
+			invalid.TargetMachineID = "m1"
+		case "clusters":
+			invalid.Clusters = []string{"demo", "other"}
+		case "operation":
+			invalid.Operation = "collect_machine"
+		}
+		if validateClusterAutomationRequest(invalid) == nil {
+			t.Fatal(field)
+		}
+	}
+}

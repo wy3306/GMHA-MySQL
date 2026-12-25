@@ -24,15 +24,21 @@ var (
 // SQLite sidecar files. Byte counts are physical file sizes on the Manager
 // host, not estimates from SQLite page counts.
 type DatabaseWALStatus struct {
-	Supported     bool      `json:"supported"`
-	Reason        string    `json:"reason,omitempty"`
-	Driver        string    `json:"driver"`
-	JournalMode   string    `json:"journal_mode,omitempty"`
-	DatabasePath  string    `json:"database_path,omitempty"`
-	DatabaseBytes int64     `json:"database_bytes"`
-	WALBytes      int64     `json:"wal_bytes"`
-	SHMBytes      int64     `json:"shm_bytes"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	LimitBytes    int64      `json:"limit_bytes"`
+	LimitsMB      []int64    `json:"limits_mb,omitempty"`
+	Pending       bool       `json:"pending"`
+	Waiting       bool       `json:"waiting"`
+	LastCleanup   *time.Time `json:"last_cleanup,omitempty"`
+	AutoError     string     `json:"auto_error,omitempty"`
+	Supported     bool       `json:"supported"`
+	Reason        string     `json:"reason,omitempty"`
+	Driver        string     `json:"driver"`
+	JournalMode   string     `json:"journal_mode,omitempty"`
+	DatabasePath  string     `json:"database_path,omitempty"`
+	DatabaseBytes int64      `json:"database_bytes"`
+	WALBytes      int64      `json:"wal_bytes"`
+	SHMBytes      int64      `json:"shm_bytes"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // DatabaseWALCleanupResult records the checkpoint result and the observable
@@ -57,6 +63,7 @@ type DatabaseMaintenanceService struct {
 	driver   string
 	filePath string
 	cleaning atomic.Bool
+	policy   walPolicy
 }
 
 func NewDatabaseMaintenanceService(db *sql.DB, dialect sqliteinfra.Dialect, cfg Config) *DatabaseMaintenanceService {
@@ -72,6 +79,7 @@ func NewDatabaseMaintenanceService(db *sql.DB, dialect sqliteinfra.Dialect, cfg 
 		filePath = sqliteMaintenanceFilePath(cfg)
 	}
 	return &DatabaseMaintenanceService{
+		policy:   walPolicy{limit: defaultWALLimit, wake: make(chan struct{}, 1)},
 		db:       db,
 		dialect:  dialect,
 		driver:   driver,
@@ -96,14 +104,22 @@ func (s *DatabaseMaintenanceService) WALStatus(ctx context.Context) (DatabaseWAL
 		status.Reason = "当前 SQLite 使用内存或不可定位的数据源，无本地 WAL 文件可清理"
 		return status, nil
 	}
-	if err := s.db.QueryRowContext(ctx, `pragma journal_mode`).Scan(&status.JournalMode); err != nil {
-		return status, fmt.Errorf("读取 SQLite journal_mode 失败: %w", err)
+	if err := s.initWALPolicy(); err != nil {
+		return status, err
 	}
-	status.JournalMode = strings.ToLower(strings.TrimSpace(status.JournalMode))
+	status.JournalMode = s.policy.mode
 	if status.JournalMode != "wal" {
 		status.Reason = fmt.Sprintf("当前 SQLite 日志模式为 %s，无 WAL 文件需要清理", status.JournalMode)
 	} else {
 		status.Supported = true
+		s.policy.mu.Lock()
+		status.LimitBytes = s.policy.limit
+		status.AutoError = s.policy.message
+		status.Pending = s.policy.pending
+		status.Waiting = s.policy.waiting
+		status.LastCleanup = s.policy.lastCleanup
+		status.LimitsMB = walLimitsMB
+		s.policy.mu.Unlock()
 	}
 
 	var err error

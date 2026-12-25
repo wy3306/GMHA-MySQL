@@ -12,6 +12,7 @@ import (
 	"time"
 
 	machinedomain "gmha/internal/domain/machine"
+	sqldomain "gmha/internal/domain/sqldiagnostic"
 	taskdomain "gmha/internal/domain/task"
 	mysqlapp "gmha/internal/mysql"
 )
@@ -237,15 +238,24 @@ func (s *HAService) collectMGRManagementStatus(ctx context.Context, clusterID st
 		go func(index int) {
 			defer probeWait.Done()
 			target := probeInputs[index]
-			taskID, output, probeErr := s.runMGRTask(ctx, target.machine, "mgr_member_status", "读取 MGR 成员状态",
-				mgrMemberProbeCommand(username, password, target.instance.Port), 45*time.Second)
+			var taskID string
+			output, probeErr := directMGRProbe(ctx, target, username, password)
+			if probeErr != nil && ctx.Err() == nil {
+				if ready, _ := s.tasks.MachineAgentReady(target.machine.ID); ready {
+					taskID, output, probeErr = s.runMGRTask(ctx, target.machine, "mgr_member_status", "读取 MGR 成员状态",
+						mgrMemberProbeCommand(username, password, target.instance.Port), 15*time.Second)
+					if probeErr != nil {
+						probeErr = errors.New("直连和 Agent 探测均失败")
+					}
+				}
+			}
 			if probeErr != nil {
 				target.member.Error = probeErr.Error()
 			} else if parsed, found := parseMGRMemberMarker(output); found {
 				parsed.MachineID, parsed.MachineName, parsed.IP, parsed.Port = target.machine.ID, target.machine.Name, target.machine.IP, target.instance.Port
 				target.member = parsed
 			} else {
-				target.member.Reachable = true
+				target.member.Error = "未返回有效的 MGR 成员状态"
 			}
 			probeResults[index] = mgrProbeResult{target: target, taskID: taskID}
 		}(index)
@@ -262,6 +272,7 @@ func (s *HAService) collectMGRManagementStatus(ctx context.Context, clusterID st
 	if len(status.Members) == 0 {
 		return status, targets, nil
 	}
+	primaries, writers := 0, 0
 	consistentGroup, queuesEmpty := true, true
 	for index := range targets {
 		member := targets[index].member
@@ -281,17 +292,38 @@ func (s *HAService) collectMGRManagementStatus(ctx context.Context, clusterID st
 			status.OnlineMemberCount++
 		}
 		if strings.EqualFold(member.Role, "PRIMARY") && strings.EqualFold(member.State, "ONLINE") {
+			primaries++
+			if !member.ReadOnly && !member.SuperReadOnly {
+				writers++
+			}
 			status.PrimaryMachineID = member.MachineID
 		}
 	}
 	status.MemberCount = len(status.Members)
 	status.Quorum = status.Available && status.OnlineMemberCount >= status.MemberCount/2+1
-	status.Healthy = status.Quorum && status.OnlineMemberCount == status.MemberCount && status.PrimaryMachineID != "" && consistentGroup && queuesEmpty
+	status.Healthy = status.Quorum && status.OnlineMemberCount == status.MemberCount && primaries == 1 && writers == 1 && consistentGroup && queuesEmpty
 	return status, targets, nil
 }
 
 func mgrMemberProbeCommand(username, password string, port int) string {
-	sql := "SELECT CONCAT(" + sqlLiteral(mgrProbeMarker) + ",CONCAT_WS(CHAR(9)," +
+	return mysqlMGRClient(username, password, port) + " --batch --raw --skip-column-names --execute=" + shellQuote(mgrMemberProbeSQL())
+}
+
+func directMGRProbe(ctx context.Context, t mgrClusterTarget, user, pass string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	db, err := (mysqlapp.DiagnosticClient{ConnectTimeout: 2 * time.Second}).Open(sqldomain.Instance{MachineIP: t.machine.IP, Port: t.instance.Port}, mysqlapp.DiagnosticCredential{Username: user, Password: pass})
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var out string
+	err = db.QueryRowContext(ctx, mgrMemberProbeSQL()).Scan(&out)
+	return out, err
+}
+
+func mgrMemberProbeSQL() string {
+	return "SELECT CONCAT(" + sqlLiteral(mgrProbeMarker) + ",CONCAT_WS(CHAR(9)," +
 		"@@server_uuid,@@server_id,@@version,COALESCE(@@group_replication_group_name,'')," +
 		"COALESCE((SELECT MEMBER_STATE FROM performance_schema.replication_group_members WHERE MEMBER_ID=@@server_uuid LIMIT 1),'OFFLINE')," +
 		"COALESCE((SELECT MEMBER_ROLE FROM performance_schema.replication_group_members WHERE MEMBER_ID=@@server_uuid LIMIT 1),'UNKNOWN')," +
@@ -299,7 +331,6 @@ func mgrMemberProbeCommand(username, password string, port int) string {
 		"COALESCE((SELECT COUNT_TRANSACTIONS_IN_QUEUE FROM performance_schema.replication_group_member_stats WHERE MEMBER_ID=@@server_uuid LIMIT 1),0)," +
 		"COALESCE((SELECT COUNT_TRANSACTIONS_REMOTE_IN_APPLIER_QUEUE FROM performance_schema.replication_group_member_stats WHERE MEMBER_ID=@@server_uuid LIMIT 1),0)," +
 		"COALESCE((SELECT COUNT_CONFLICTS_DETECTED FROM performance_schema.replication_group_member_stats WHERE MEMBER_ID=@@server_uuid LIMIT 1),0)))"
-	return mysqlMGRClient(username, password, port) + " --batch --raw --skip-column-names --execute=" + shellQuote(sql)
 }
 
 func mysqlMGRClient(username, password string, port int) string {
@@ -498,6 +529,9 @@ func mgrActionSuccessMessage(action string) string {
 }
 
 func (s *HAService) runMGRTask(ctx context.Context, machine machinedomain.Machine, operation, display, command string, timeout time.Duration) (string, string, error) {
+	if ready, reason := s.tasks.MachineAgentReady(machine.ID); !ready {
+		return "", "", errors.New(reason)
+	}
 	detail, err := s.tasks.CreateExecTaskWithOptions(ctx, machine.IP, command, ExecTaskOptions{
 		Internal: true, Operation: operation, DisplayName: display, StepName: display,
 	})

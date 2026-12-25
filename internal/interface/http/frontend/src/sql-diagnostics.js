@@ -8,7 +8,7 @@ const request = async (path, options = {}) => {
   const raw = await response.text()
   let payload = {}
   try { payload = raw ? JSON.parse(raw) : {} } catch (_) {}
-  if (!response.ok) throw new Error(payload.error || raw || `HTTP ${response.status}`)
+  if (!response.ok) throw Object.assign(new Error(payload.error || raw || `HTTP ${response.status}`), { diagnostics: payload.diagnostics })
   return payload
 }
 
@@ -34,7 +34,9 @@ export default {
     const loading = ref(false)
     const error = ref('')
     const notice = ref('')
-    const current = ref({ items: [], statuses: [], complete: true, warnings: [] })
+    const current = ref({ items: [], statuses: [], complete: false, warnings: [] })
+    const currentFailure = ref('')
+    let currentRequest = 0
     const top = ref({ items: [], coverage: { complete: true, statuses: [], warnings: [] } })
     const slow = ref({ items: [], coverage: { complete: true, statuses: [], warnings: [] }, total: 0 })
     const history = ref({ items: [], coverage: { complete: true, statuses: [], warnings: [] }, total: 0 })
@@ -109,13 +111,21 @@ export default {
       return value ? `?${value}` : ''
     }
     async function loadCurrent(silent = false) {
+      if (silent && loading.value) return
+      const id = ++currentRequest
       if (!silent) loading.value = true
-      error.value = ''
       try {
-        current.value = await request(`/sql-diagnostics/current${currentQuery()}`)
-        refreshedAt.value = current.value.collected_at || new Date().toISOString()
-      } catch (err) { error.value = err.message }
-      finally { if (!silent) loading.value = false }
+        const result = await request(`/sql-diagnostics/current${currentQuery()}`)
+        if (id !== currentRequest) return
+        current.value = result
+        currentFailure.value = ''
+        refreshedAt.value = result.collected_at || new Date().toISOString()
+      } catch (err) {
+        if (id !== currentRequest) return
+        currentFailure.value = err.message
+        current.value = { items: [], statuses: err.diagnostics?.statuses || [], complete: false, warnings: err.diagnostics?.warnings || [] }
+        refreshedAt.value = err.diagnostics?.collected_at || new Date().toISOString()
+      } finally { if (!silent && id === currentRequest) loading.value = false }
     }
     async function loadTop() {
       loading.value = true; error.value = ''
@@ -175,6 +185,9 @@ export default {
       if (tab.value === 'audit') return loadAudits()
     }
     function chooseTab(value) {
+      currentRequest++
+      loading.value = false
+      error.value = ''
       tab.value = value
       selected.value = null
       if (value === 'settings') loadConfig()
@@ -319,7 +332,7 @@ export default {
     onUnmounted(() => { if (timer) clearInterval(timer) })
 
     return {
-      tab, loading, error, notice, current, top, slow, history, audits, config, configDraft,
+      tab, loading, error, notice, currentFailure, current, top, slow, history, audits, config, configDraft,
       range, customStart, customEnd, cluster, instanceKey, keyword, topSortKey, topSortDirection,
       slowSortKey, slowSortDirection, expandedTopSQL, slowThreshold,
       selected, killDialog, killReason, killConfirmation, killBusy, autoRefresh, refreshedAt,
@@ -333,11 +346,11 @@ export default {
     <section class="sql-diagnostics-page">
       <header class="sql-diag-page-head">
         <div><p>SQL OBSERVABILITY</p><h3>SQL 诊断</h3><span>{{ effectiveCluster }} · 实时执行、区间聚合与历史回放</span></div>
-        <div class="sql-diag-live-state"><span :class="{loading,warning:!['settings','audit'].includes(tab) && (!activeCoverage.complete || activeCoverage.warnings?.length)}"><i></i>{{ tab==='settings' ? '全局配置' : tab==='audit' ? '审计记录' : activeCoverage.complete && !activeCoverage.warnings?.length ? '采集正常' : '采集不完整' }}</span><small>{{ refreshedAt ? '更新于 '+date(refreshedAt) : '等待首次采集' }}</small><button class="icon-button" type="button" :disabled="loading" title="刷新当前视图" @click="refreshActive()">↻</button></div>
+        <div class="sql-diag-live-state"><span :class="{loading,failed:tab==='current' && currentFailure,warning:!['settings','audit'].includes(tab) && (!activeCoverage.complete || activeCoverage.warnings?.length)}"><i></i>{{ tab==='settings' ? '全局配置' : tab==='audit' ? '审计记录' : tab==='current' && currentFailure ? '采集失败' : tab==='current' && !refreshedAt ? '等待采集' : activeCoverage.complete && !activeCoverage.warnings?.length ? '采集正常' : '采集不完整' }}</span><small>{{ refreshedAt ? (tab==='current' && currentFailure ? '尝试于 ' : '更新于 ')+date(refreshedAt) : '等待首次采集' }}</small><button class="icon-button" type="button" :disabled="loading" title="刷新当前视图" @click="refreshActive()">↻</button></div>
       </header>
 
       <nav class="sql-diag-tabs" aria-label="SQL 诊断分类">
-        <button type="button" :class="{active:tab==='current'}" @click="chooseTab('current')">实时 SQL <span>{{ current.items?.length || 0 }}</span></button>
+        <button type="button" :class="{active:tab==='current'}" @click="chooseTab('current')">实时 SQL <span v-if="!currentFailure">{{ current.items?.length || 0 }}</span></button>
         <button type="button" :class="{active:tab==='top'}" @click="chooseTab('top')">TOP-SQL</button>
         <button type="button" :class="{active:tab==='slow'}" @click="chooseTab('slow')">慢 SQL</button>
         <button type="button" :class="{active:tab==='history'}" @click="chooseTab('history')">历史回放</button>
@@ -347,7 +360,11 @@ export default {
 
       <div v-if="error" class="sql-diag-message error"><b>请求失败</b><span>{{ error }}</span><button @click="error=''">×</button></div>
       <div v-if="notice" class="sql-diag-message notice"><b>操作完成</b><span>{{ notice }}</span><button @click="notice=''">×</button></div>
-      <div v-if="activeCoverage.warnings?.length && tab!=='settings' && tab!=='audit'" class="sql-coverage-warning">
+      <div v-if="tab==='current' && currentFailure" role="alert" class="sql-diag-message error">
+        <b>采集失败</b><div>{{ currentFailure }}<div v-for="warning in current.warnings" :key="warning">{{ warning }}</div></div>
+        <button type="button" :disabled="loading" @click="refreshActive()">重试</button>
+      </div>
+      <div v-else-if="activeCoverage.warnings?.length && tab!=='settings' && tab!=='audit'" class="sql-coverage-warning">
         <div><b>当前结果可能不完整</b><span>{{ activeCoverage.warnings[0] }}</span></div>
         <details v-if="activeCoverage.warnings.length>1"><summary>查看全部 {{ activeCoverage.warnings.length }} 项</summary><p v-for="warning in activeCoverage.warnings" :key="warning">{{ warning }}</p></details>
       </div>
@@ -369,8 +386,8 @@ export default {
         <label v-if="range==='custom' && tab!=='current'">结束<input v-model="customEnd" type="datetime-local"></label>
       </section>
 
-      <section v-if="tab==='current'" class="sql-diag-panel">
-        <div class="sql-diag-summary"><article><small>正在执行</small><b>{{ current.items?.length || 0 }}</b><span>已排除 Sleep</span></article><article><small>慢查询</small><b>{{ (current.items||[]).filter(item=>item.elapsed_ms>=slowThreshold).length }}</b><span>阈值 {{ duration(slowThreshold) }}</span></article><article><small>最长执行</small><b>{{ duration(Math.max(0,...(current.items||[]).map(item=>item.elapsed_ms))) }}</b><span>服务器计时</span></article><article><small>采集覆盖</small><b>{{ healthyCount }}/{{ statusCount }}</b><span>实例状态正常</span></article></div>
+      <section v-if="tab==='current' && !currentFailure" class="sql-diag-panel">
+        <div class="sql-diag-summary"><article><small>正在执行</small><b>{{ current.items?.length || 0 }}</b><span>已排除 Sleep</span></article><article><small>慢查询</small><b>{{ (current.items||[]).filter(item=>item.elapsed_ms>=slowThreshold).length }}</b><span>阈值 {{ duration(slowThreshold) }}</span></article><article><small>最长执行</small><b>{{ duration(Math.max(0,...(current.items||[]).map(item=>item.elapsed_ms))) }}</b><span>服务器计时</span></article><article><small>采集覆盖</small><b>{{ healthyCount }}/{{ statusCount }}</b><span>{{ (current.statuses||[]).filter(s=>s.source==='agent').length }} 台由 Agent 本机采集</span></article></div>
         <div class="sql-table-wrap"><table class="sql-live-table"><thead><tr><th>SQL 内容</th><th>实例 / 进程</th><th>用户 / 客户端</th><th>数据库 / 状态</th><th>执行时间</th><th>操作</th></tr></thead><tbody>
           <tr v-for="item in current.items" :key="item.id">
             <td class="sql-text-cell"><button class="sql-preview-button" type="button" @click="selected=item"><code>{{ sqlPreview(item) }}</code><small>{{ item.digest ? 'Digest '+item.digest.slice(0,20)+'…' : '暂无 Digest' }}</small></button></td>

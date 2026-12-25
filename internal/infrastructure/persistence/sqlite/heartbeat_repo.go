@@ -20,7 +20,8 @@ const (
 
 // HeartbeatRepository 是心跳状态的 SQLite 仓储实现。
 type HeartbeatRepository struct {
-	db *DB
+	recent *recentTrends
+	db     *DB
 }
 
 func NewHeartbeatRepository(db *DB) *HeartbeatRepository {
@@ -102,6 +103,41 @@ func (r *HeartbeatRepository) Migrate() error {
 	_, _ = r.db.Exec(`alter table agent_latest_status add column metrics_json text not null default '[]'`)
 	_, _ = r.db.Exec(`alter table agent_metric_snapshot add column is_abnormal integer not null default 0`)
 	_, _ = r.db.Exec(`alter table performance_metric_sample add column heartbeat_abnormal integer not null default 0`)
+	if err == nil && r.db.dialect == DialectSQLite {
+		// While healthy, latest itself is the last normal report. Copy it only
+		// when it is about to be overwritten by a fault or a timeout.
+		_, err = r.db.Exec(`
+		create table if not exists agent_last_normal as select * from agent_latest_status where 0;
+		create unique index if not exists idx_last_normal_agent on agent_last_normal(agent_id);
+		create trigger if not exists gmha_save_normal before update on agent_latest_status
+		when old.current_state='ONLINE' and old.overall_health='HEALTHY'
+		and (new.current_state!='ONLINE' or new.overall_health!='HEALTHY'
+		or exists(select 1 from json_each(new.checks_json) where value->>'status' is not 'OK')
+		or exists(select 1 from json_each(new.metrics_json) where value->>'success' is not 1))
+		and not exists(select 1 from json_each(old.checks_json) where value->>'status' is not 'OK')
+		and not exists(select 1 from json_each(old.metrics_json) where value->>'success' is not 1)
+		begin
+		insert into agent_last_normal select * from agent_latest_status where agent_id=old.agent_id
+		on conflict(agent_id) do nothing;
+		end;
+		create trigger if not exists gmha_return_normal after update on agent_latest_status
+		when new.current_state='ONLINE' and new.overall_health='HEALTHY'
+		and exists(select 1 from agent_last_normal where agent_id=new.agent_id)
+		and not exists(select 1 from json_each(new.checks_json) where value->>'status' is not 'OK')
+		and not exists(select 1 from json_each(new.metrics_json) where value->>'success' is not 1)
+		begin delete from agent_last_normal where agent_id=new.agent_id; end;
+		create trigger if not exists gmha_delete_normal after delete on agent_latest_status
+		begin delete from agent_last_normal where agent_id=old.agent_id; end;
+		-- Before this migration a timeout left the last received metrics in latest.
+		insert or ignore into agent_last_normal
+		select * from agent_latest_status as l
+		where current_state in ('SUSPECT','OFFLINE') and overall_health='HEALTHY'
+		and unixepoch(last_healthy_at)=unixepoch(last_heartbeat_at)
+		and not exists(select 1 from agent_last_normal where agent_id=l.agent_id)
+		and not exists(select 1 from json_each(l.checks_json) where value->>'status' is not 'OK')
+		and not exists(select 1 from json_each(l.metrics_json) where value->>'success' is not 1);
+ `)
+	}
 	return err
 }
 
@@ -110,6 +146,14 @@ func (r *HeartbeatRepository) Migrate() error {
 // work in the heartbeat request path.
 func (r *HeartbeatRepository) AppendMetricSnapshot(ctx context.Context, item hbdomain.MetricSnapshot) error {
 	if len(item.Metrics) == 0 {
+		return nil
+	}
+	if r.recent != nil && !item.Abnormal {
+		data, err := json.Marshal(item)
+		if err != nil {
+			return err
+		}
+		r.recent.snapshots.add([]trendEntry{{machine: item.MachineID, cluster: item.ClusterID, at: item.CollectedAt, data: data}})
 		return nil
 	}
 	metricsJSON, err := json.Marshal(item.Metrics)
@@ -175,6 +219,13 @@ func (r *HeartbeatRepository) CleanupMetricHistory(ctx context.Context, before t
 }
 
 func (r *HeartbeatRepository) AppendMetricSamples(ctx context.Context, items []hbdomain.MetricSample) error {
+	if r.recent != nil {
+		var err error
+		items, err = r.recent.split(items)
+		if err != nil {
+			return err
+		}
+	}
 	if len(items) == 0 {
 		return nil
 	}
@@ -264,7 +315,13 @@ func (r *HeartbeatRepository) ListMetricSamples(ctx context.Context, query hbdom
 		item.CollectedAt, _ = time.Parse(time.RFC3339Nano, collectedAt)
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if r.recent != nil {
+		return r.recent.mergeSamples(out, query, limit)
+	}
+	return out, nil
 }
 
 func metricSampleKey(item hbdomain.MetricSample, labelsJSON string) string {
@@ -319,7 +376,13 @@ func (r *HeartbeatRepository) ListMetricSnapshots(ctx context.Context, clusterID
 		item.CollectedAt, _ = time.Parse(time.RFC3339Nano, collectedAt)
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if r.recent != nil {
+		return r.recent.mergeSnapshots(out, clusterID, since, time.Time{}, limit)
+	}
+	return out, nil
 }
 
 func (r *HeartbeatRepository) ListMetricSnapshotsRange(ctx context.Context, clusterID string, start, end time.Time, limit int) ([]hbdomain.MetricSnapshot, error) {
@@ -353,7 +416,13 @@ func (r *HeartbeatRepository) ListMetricSnapshotsRange(ctx context.Context, clus
 		item.CollectedAt, _ = time.Parse(time.RFC3339Nano, collectedAt)
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if r.recent != nil {
+		return r.recent.mergeSnapshots(out, clusterID, start, end, limit)
+	}
+	return out, nil
 }
 
 func (r *HeartbeatRepository) UpsertLatestStatus(ctx context.Context, item hbdomain.LatestStatus) error {
@@ -468,5 +537,12 @@ func (r *HeartbeatRepository) DeleteByMachineID(ctx context.Context, machineID s
 	if _, err := tx.ExecContext(ctx, `delete from performance_metric_sample where machine_id = ?`, machineID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if r.recent != nil {
+		r.recent.samples.forget(machineID)
+		r.recent.snapshots.forget(machineID)
+	}
+	return nil
 }

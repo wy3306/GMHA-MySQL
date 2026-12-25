@@ -231,7 +231,7 @@ func (s *ManagerRuntimeService) TestDatabase(ctx context.Context, cfg ManagerRun
 }
 
 func (s *ManagerRuntimeService) managerHealthy(ctx context.Context, cfg ManagerRuntimeConfig) bool {
-	endpoint, err := managerHealthURL(cfg.ManagerHTTPAddr)
+	endpoint, err := localManagerHealthURL(cfg)
 	if err != nil {
 		return false
 	}
@@ -256,6 +256,25 @@ func (s *ManagerRuntimeService) managerHealthy(ctx context.Context, cfg ManagerR
 		Status string `json:"status"`
 	}
 	return json.Unmarshal(body, &result) == nil && result.Status == "ok"
+}
+
+// Self-checks must follow the HTTP listener, even when the advertised
+// address is on a different interface or has changed since startup.
+func localManagerHealthURL(cfg ManagerRuntimeConfig) (string, error) {
+	if !strings.HasPrefix(cfg.ListenGRPC, "auto:") {
+		return managerHealthURL(cfg.ManagerHTTPAddr)
+	}
+	host, port, err := net.SplitHostPort(cfg.ListenHTTP)
+	if err != nil || port == "" || port == "0" {
+		return managerHealthURL(cfg.ManagerHTTPAddr)
+	}
+	if host == "" || host == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	if host == "::" {
+		host = "::1"
+	}
+	return managerHealthURL("http://" + net.JoinHostPort(host, port))
 }
 
 func managerHealthURL(raw string) (string, error) {
@@ -581,6 +600,9 @@ func normalizeManagerRuntimeConfig(cfg ManagerRuntimeConfig) ManagerRuntimeConfi
 		cfg.ManagerHTTPAddr = DefaultManagerHTTPAddr()
 	}
 	cfg.ManagerGRPCAddr = NormalizeManagerGRPCAddr(cfg.ManagerHTTPAddr, cfg.ManagerGRPCAddr)
+	if strings.HasPrefix(cfg.ListenGRPC, "auto:") {
+		cfg = refreshAutoManagerAddresses(cfg, managerLocalIPv4Addrs())
+	}
 	return cfg
 }
 
@@ -895,4 +917,28 @@ func emptyStringAsDash(v string) string {
 		return "-"
 	}
 	return v
+}
+
+// Replace a stale DHCP address shared by both auto endpoints only when a
+// physical interface is still on that subnet. Keep DNS and explicit routes.
+func refreshAutoManagerAddresses(cfg ManagerRuntimeConfig, locals []managerLocalAddr) ManagerRuntimeConfig {
+	host, port, err := net.SplitHostPort(cfg.ManagerGRPCAddr)
+	u, parseErr := url.Parse(cfg.ManagerHTTPAddr)
+	old := net.ParseIP(host)
+	if err != nil || parseErr != nil || u.Hostname() != host || !old.IsPrivate() || isLocalIPv4(old, locals) {
+		return cfg
+	}
+	for _, local := range locals {
+		if local.network != nil && local.network.Contains(old) && !isVirtualInterface(local.interfaceName) {
+			cfg.ManagerGRPCAddr = net.JoinHostPort(local.ip.String(), port)
+			if u.Port() != "" {
+				u.Host = net.JoinHostPort(local.ip.String(), u.Port())
+			} else {
+				u.Host = local.ip.String()
+			}
+			cfg.ManagerHTTPAddr = u.String()
+			break
+		}
+	}
+	return cfg
 }

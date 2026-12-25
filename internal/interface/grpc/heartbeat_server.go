@@ -3,6 +3,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -54,9 +55,21 @@ func Serve(ctx context.Context, service *app.HeartbeatService, listen string) er
 
 // ServeListener 在指定监听器上启动 gRPC 心跳服务，并启动定时协调协程。
 func ServeListener(ctx context.Context, service *app.HeartbeatService, lis net.Listener) error {
+	return ServeWithRoutes(ctx, service, lis, nil, nil)
+}
+
+func ServeWithRoutes(ctx context.Context, service *app.HeartbeatService, lis net.Listener, routes *app.AgentRoutes, machines *app.MachineService) error {
 	server := grpc.NewServer(grpc.ForceServerCodec(hbgrpc.JSONCodec{}))
 	hbgrpc.RegisterHeartbeatServiceServer(server, NewHeartbeatServer(service))
 
+	if routes != nil {
+		_, port, _ := net.SplitHostPort(lis.Addr().String())
+		go routes.Watch(ctx, machines, port, func(l net.Listener) {
+			if err := server.Serve(l); err != nil && ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Printf("Agent listener: %v", err)
+			}
+		})
+	}
 	go func() {
 		<-ctx.Done()
 		server.GracefulStop()

@@ -18,11 +18,11 @@ const request = async (path = '', options = {}) => {
 
 const emptyProvider = () => ({
   id: '', name: 'DeepSeek 运维模型', type: 'deepseek', base_url: 'https://api.deepseek.com',
-  model: 'deepseek-v4-flash', api_key: '', enabled: true, is_default: true
+  model: 'deepseek-flash', api_key: '', enabled: true, is_default: true
 })
 
 const providerPresets = {
-  deepseek: { name: 'DeepSeek 运维模型', base_url: 'https://api.deepseek.com', model: 'deepseek-v4-flash' },
+  deepseek: { name: 'DeepSeek 运维模型', base_url: 'https://api.deepseek.com', model: 'deepseek-flash' },
   qwen: { name: '通义千问运维模型', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
   openai: { name: 'OpenAI 运维模型', base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   anthropic: { name: 'Anthropic 运维模型', base_url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
@@ -48,7 +48,27 @@ const sessionAPIError = error => error?.status === 404
   ? '会话服务尚未加载。当前对话已保留，请重启 Manager 后再使用新建或归档功能。'
   : error.message
 
+const InvestigationTrace = {
+  props: { trace: { type: Object, required: true } },
+  data: () => ({ labels: { ok: '已返回', limited: '受限制', invalid: '参数无效', unavailable: '未获取' } }),
+  template: `
+    <div class="ai-investigation">
+      <small v-if="trace.fallback">模型不支持工具调用，已使用平台快照分析</small>
+      <details v-else-if="trace.tools?.length">
+        <summary>{{ trace.engine }} · {{ trace.rounds }} 轮分析 · {{ trace.tools.length }} 次只读查询</summary>
+        <ol>
+          <li v-for="(tool,index) in trace.tools" :key="index">
+            <span>{{ tool.label }} <code v-if="tool.target">{{ tool.target }}</code></span>
+            <span :class="{ warning: tool.status!=='ok' }">{{ labels[tool.status] || '未知' }} · {{ tool.duration_ms }} ms</span>
+          </li>
+        </ol>
+      </details>
+      <small v-else>{{ trace.engine }} · 仅使用已有上下文</small>
+    </div>`
+}
+
 export default {
+  components: { InvestigationTrace },
   name: 'AIAutomation',
   setup() {
     const loading = ref(true)
@@ -589,7 +609,7 @@ export default {
               <div v-if="overview.runs?.length">
                 <article v-for="run in overview.runs.slice(0,4)" :key="run.id">
                   <i :class="run.status">{{ run.status==='succeeded' ? '✓' : run.status==='running' ? '…' : '!' }}</i>
-                  <span><b>{{ run.summary || (run.status==='running' ? '正在分析监控数据' : run.error) }}</b><small>{{ run.trigger==='scheduled' ? '定时巡检' : '手动分析' }} · {{ shortDate(run.started_at) }}</small></span>
+                  <span><b>{{ run.summary || (run.status==='running' ? '正在分析监控数据' : run.error) }}</b><small>{{ run.trigger==='scheduled' ? '定时巡检' : '手动分析' }} · {{ shortDate(run.started_at) }}</small><investigation-trace v-if="run.investigation" :trace="run.investigation" /></span>
                   <em v-if="run.plan_ids?.length">{{ run.plan_ids.length }} 个计划</em>
                 </article>
               </div>
@@ -617,20 +637,21 @@ export default {
             <div ref="chatStream" class="ai-chat-stream">
               <section v-if="!messages.length" class="ai-chat-welcome">
                 <div>✦</div><h3>从一个运维问题开始</h3><p>我会读取 GMHA 当前的监控与告警上下文，说明证据，并在需要时生成可审批的修复计划。</p>
-                <nav><button @click="sendPrompt('分析当前所有活动告警，按影响范围和紧急程度排序。')">分析活动告警</button><button @click="sendPrompt('哪些机器存在容量或稳定性风险？请给出判断证据。')">识别容量风险</button><button @click="sendPrompt('检查 Agent 离线问题，生成安全的修复计划。')">检查 Agent</button></nav>
+                <nav><button @click="sendPrompt('分析当前所有活动告警，按影响范围和紧急程度排序。')">分析活动告警</button><button @click="sendPrompt('哪些机器存在容量或稳定性风险？请给出判断证据。')">识别容量风险</button><button @click="sendPrompt('检查 Agent 离线问题，生成安全的修复计划。')">检查 Agent</button><button @click="sendPrompt('核对集群实时读写状态、复制拓扑、VIP 和近期告警，找出没有可写主库的集群。仅诊断，不执行变更。')">核对主库状态</button></nav>
               </section>
               <article v-for="message in messages" :key="message.id" :class="['ai-message',message.role,{pending:message.pending}]">
                 <div>{{ message.role==='assistant' ? '✦' : '你' }}</div>
                 <span>
                   <small>{{ message.role==='assistant' ? 'GMHA Copilot' : '运维人员' }} · {{ message.pending ? '正在发送' : shortDate(message.created_at) }}</small>
                   <p>{{ message.content }}</p>
+                  <investigation-trace v-if="message.investigation" :trace="message.investigation" />
                   <section v-if="message.plan_id && planForMessage(message.plan_id)" :class="['ai-inline-plan',planForMessage(message.plan_id).risk]">
                     <div><b>{{ planForMessage(message.plan_id).action_label }}</b><small>{{ riskLabel(planForMessage(message.plan_id).risk) }} · {{ statusLabel(planForMessage(message.plan_id).status) }}</small><p v-if="planForMessage(message.plan_id).error" class="ai-inline-plan-error">{{ planForMessage(message.plan_id).error }}</p></div>
                     <button class="secondary" @click="selectChatPlan(planForMessage(message.plan_id))">{{ planForMessage(message.plan_id).status==='blocked' ? '查看处理方案' : planForMessage(message.plan_id).status==='failed' ? '查看异常分析' : ['executing','submitted','succeeded'].includes(planForMessage(message.plan_id).status) ? '查看执行进度' : '查看并审批' }}</button>
                   </section>
                 </span>
               </article>
-              <article v-if="busy==='chat'" class="ai-message assistant thinking"><div>✦</div><span><small>GMHA Copilot</small><p><i></i><i></i><i></i> 正在读取监控上下文并分析…</p></span></article>
+              <article v-if="busy==='chat'" class="ai-message assistant thinking"><div>✦</div><span><small>GMHA Copilot</small><p><i></i><i></i><i></i> 正在分析平台状态，按需查询只读数据…</p></span></article>
             </div>
             <form class="ai-chat-input" @submit.prevent="sendPrompt()">
               <textarea v-model="prompt" rows="3" :disabled="!defaultProvider" :placeholder="defaultProvider ? '描述你想分析或处理的运维问题…' : '请先在“模型接入”中配置默认大模型'" @keydown="handlePromptKeydown"></textarea>
@@ -734,12 +755,12 @@ export default {
 
       <template v-else-if="tab==='providers'">
         <section class="ai-config-page">
-          <header class="ai-page-head"><div><span>MODEL PROVIDERS</span><h3>模型接入</h3><p>支持主流云模型、OpenAI 兼容服务与本地 Ollama。API 密钥使用 Manager 本地密钥加密保存。</p></div><button class="primary" @click="openProvider()">＋ 接入新模型</button></header>
+          <header class="ai-page-head"><div><span>MODEL PROVIDERS</span><h3>模型接入</h3><p>支持 DeepSeek、通义千问、OpenAI、Claude、Ollama 和自定义兼容服务。API 密钥使用 Manager 本地密钥加密保存。</p></div><button class="primary" @click="openProvider()">＋ 接入新模型</button></header>
           <div class="ai-provider-grid">
             <article v-for="item in overview.providers" :key="item.id" class="panel ai-provider-card">
-              <header><div :class="['ai-provider-logo',item.type]">{{ item.type==='deepseek' ? 'DS' : item.type==='qwen' ? 'QW' : item.type==='anthropic' ? 'AN' : item.type==='ollama' ? 'OL' : 'AI' }}</div><span><b>{{ item.name }}</b><small>{{ providerLabel(item.type) }}</small></span><em v-if="item.is_default">默认</em></header>
+              <header><div :class="['ai-provider-logo',item.type]">{{ item.type==='deepseek' ? 'DS' : item.type==='qwen' ? 'QW' : item.type==='anthropic' ? 'AN' : item.type==='ollama' ? 'OL' : 'AI' }}</div><span><b>{{ item.name }}</b><small>{{ providerLabel(item.type) }}{{ item.type==='deepseek' ? ' · OpenAI 兼容协议' : '' }}</small></span><em v-if="item.is_default">默认</em></header>
               <dl><div><dt>模型</dt><dd>{{ item.model }}</dd></div><div><dt>API 地址</dt><dd>{{ item.base_url }}</dd></div><div><dt>凭据</dt><dd>{{ item.has_api_key ? '已加密保存' : item.type==='ollama' ? '本地免密' : '未配置' }}</dd></div></dl>
-              <div :class="['ai-provider-health',item.last_status || 'unknown']"><i></i><span><b>{{ item.last_status==='connected' ? '连接正常' : item.last_status==='failed' ? '连接失败' : '尚未测试' }}</b><small>{{ item.last_error || (item.last_tested_at ? date(item.last_tested_at) : '保存后建议进行连接测试') }}</small></span></div>
+              <div :class="['ai-provider-health',item.last_status || 'unknown']"><i></i><span><b>{{ item.last_status==='connected' ? '上次连接成功' : item.last_status==='failed' ? '上次连接失败' : '尚未测试' }}</b><small>{{ item.last_error || (item.last_tested_at ? date(item.last_tested_at) : '保存后建议进行连接测试') }}</small></span></div>
               <footer><button class="danger-link" @click="removeProvider(item)">移除</button><span></span><button class="secondary" :disabled="busy===('test:'+item.id)" @click="testProvider(item)">{{ busy===('test:'+item.id) ? '测试中…' : '测试连接' }}</button><button class="primary" @click="openProvider(item)">编辑</button></footer>
             </article>
             <button class="ai-provider-add" @click="openProvider()"><span>＋</span><b>接入另一个模型</b><small>云模型 / 私有模型 / 本地模型</small></button>
@@ -812,7 +833,7 @@ export default {
             <label>提供商<select v-model="providerForm.type" @change="choosePreset"><option value="deepseek">DeepSeek</option><option value="qwen">通义千问（OpenAI 兼容）</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="ollama">本地 Ollama</option><option value="custom">自定义 OpenAI 兼容服务</option></select></label>
             <label>显示名称<input v-model.trim="providerForm.name" required placeholder="例如：生产运维模型"></label>
             <label class="wide">API 地址<input v-model.trim="providerForm.base_url" required placeholder="https://api.example.com/v1"><small>远程服务必须使用 HTTPS；本地回环地址允许 HTTP。</small></label>
-            <label>模型名称<input v-model.trim="providerForm.model" required placeholder="例如：deepseek-v4-flash"></label>
+            <label>模型名称<input v-model.trim="providerForm.model" required placeholder="例如：deepseek-flash"></label>
             <label>API 密钥<input v-model="providerForm.api_key" :required="providerForm.type!=='ollama' && !providerForm.has_api_key" type="password" autocomplete="new-password" placeholder="仅在 Manager 端加密保存"></label>
             <section class="ai-provider-options wide">
               <label class="ai-check-row"><input v-model="providerForm.enabled" type="checkbox"><span><b>启用此模型</b><small>停用后不会用于对话和定时分析。</small></span></label>

@@ -206,7 +206,9 @@ func (c *Checker) ensureHeartbeat(ctx context.Context, db *sql.DB, key string) e
 	return nil
 }
 
-func openDB(instance InstanceConfig) (*sql.DB, error) {
+func openDB(instance InstanceConfig) (*sql.DB, error) { return OpenMonitorDB(instance) }
+
+func OpenMonitorDB(instance InstanceConfig) (*sql.DB, error) {
 	cfg := mysqlDriver.NewConfig()
 	cfg.User = instance.Username
 	cfg.Passwd = instance.Password

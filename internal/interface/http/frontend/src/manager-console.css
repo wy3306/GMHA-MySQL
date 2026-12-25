@@ -206,3 +206,19 @@
   .manager-vip-workspace form>footer>div{justify-content:flex-end}
   .manager-vip-current{grid-template-columns:1fr 1fr}
 }
+
+.wal-policy { margin:0 20px 18px; padding:16px; border:1px solid #dce5f3; border-radius:10px; color:#435571; font-size:13px; }
+.wal-policy-row { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.wal-policy label { font-weight:600; color:#213653; }
+.wal-policy output { color:#2657d9; font-weight:700; font-size:17px; }
+.wal-policy input[type=range] { display:block; accent-color:#365fe7; width:100%; height:26px; padding:0; margin:10px 0 0; cursor:pointer; box-shadow:none; }
+.wal-scale { position:relative; display:flex; justify-content:space-between; color:#60738d; font-size:11px; }
+.wal-scale span:nth-child(2),.wal-scale span:nth-child(3),.wal-scale span:nth-child(4) { position:absolute; transform:translateX(-50%); left:50%; }
+.wal-scale span:nth-child(2) { left:21.43%; }
+.wal-scale span:nth-child(4) { left:78.57%; }
+.wal-policy p { line-height:1.65; font-size:12px; margin:14px 0; }
+.wal-policy p[role=alert] { color:#b42318; margin-bottom:0; }
+@media(max-width:650px) {
+ .wal-scale span:nth-child(2),.wal-scale span:nth-child(4) { display:none; }
+ .wal-policy { margin-inline:10px; padding:12px; }
+}

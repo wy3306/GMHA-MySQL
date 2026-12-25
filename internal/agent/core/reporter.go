@@ -37,5 +37,6 @@ func (r *Reporter) Report(msg taskdomain.ReportEnvelope) error {
 	if msg.Event != nil && msg.Event.CreatedAt.IsZero() {
 		msg.Event.CreatedAt = time.Now().UTC()
 	}
+	r.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
 	return websocket.JSON.Send(r.conn, msg)
 }

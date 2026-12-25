@@ -147,10 +147,15 @@ func selectManagerHostCandidates(target net.IP, configuredHost string, locals []
 		selected = routed.String()
 	}
 	if selected == "" && target != nil {
+		bestPrefix := -1
 		for _, local := range locals {
-			if local.network != nil && local.network.Contains(target) {
+			if local.network == nil || !local.network.Contains(target) {
+				continue
+			}
+			prefix, _ := local.network.Mask.Size()
+			if prefix > bestPrefix {
 				selected = local.ip.String()
-				break
+				bestPrefix = prefix
 			}
 		}
 	}

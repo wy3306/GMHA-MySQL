@@ -167,6 +167,42 @@ export default {
       } finally { databaseTesting.value = false }
     }
 
+    const walDraft = ref(null)
+    const walSteps = computed(() => walStatus.value.limits_mb || [])
+    const walLimit = computed(() => walDraft.value ?? walStatus.value.limit_bytes)
+    const walIndex = computed(() => walSteps.value.indexOf(walLimit.value < 0 ? -1 : walLimit.value / 1048576))
+    const walDue = computed(() => {
+      const { limit_bytes, wal_bytes } = walStatus.value
+      return limit_bytes >= 0 && wal_bytes > 0 && wal_bytes >= limit_bytes
+    })
+    function limitLabel(bytes) {
+      if (bytes === -1) return '无限制'
+      if (bytes === 0) return '不留 WAL'
+      const mb = bytes / 1048576
+      return mb >= 1024 ? mb / 1024 + ' GB' : mb + ' MB'
+    }
+    function selectLimit(event) {
+      const mb = walSteps.value[Number(event.target.value)]
+      const next = mb < 0 ? -1 : mb * 1048576
+      walDraft.value = next === walStatus.value.limit_bytes ? null : next
+    }
+    async function saveWALLimit() {
+      busy.value = 'wal-limit'
+      error.value = notice.value = ''
+      try {
+        const saved = await managerRequest('/manager/database/wal', {
+          method: 'PUT', body: JSON.stringify({ limit_bytes: walLimit.value })
+        })
+        walStatus.value.limit_bytes = saved.limit_bytes
+        walDraft.value = null
+        notice.value = 'WAL 回收策略已保存 · ' + limitLabel(saved.limit_bytes)
+        await loadWALStatus(false)
+      } catch (err) {
+        error.value = '保存 WAL 策略失败：' + err.message
+      } finally {
+        busy.value = ''
+      }
+    }
     async function loadWALStatus(silent = false) {
       walLoading.value = true
       try {
@@ -306,7 +342,7 @@ export default {
 
     return {
       view, status, form, ha, haForm, nodeForm, rebuildForm, databaseTesting, databaseVerified, databaseChanged,
-      walStatus, walLoading,
+      walStatus, walLoading, walSteps, walIndex, walLimit, walDue, selectLimit, limitLabel, saveWALLimit,
       busy, notice, error, unreachable, nodes, activeNode, onlineCount, canSaveDatabase, vipTargetID, vipTargetNode,
       vipInterfaces, vipInterfacesLoading, vipSelectedInterface,
       setView, chooseDatabase, resetDatabaseVerification, load, testDatabase, loadWALStatus, cleanWAL, formatStorageBytes, saveRuntime, runtimeAction,
@@ -364,16 +400,35 @@ export default {
               <div v-else class="manager-form-fields">
                 <label>数据库地址<input v-model.trim="form.database_host" @input="resetDatabaseVerification" required placeholder="10.0.0.20"></label><label>端口<input v-model.number="form.database_port" @input="resetDatabaseVerification" type="number" min="1" max="65535" required></label><label>数据库名称<input v-model.trim="form.database_name" @input="resetDatabaseVerification" required placeholder="gmha"></label><label>数据库账号<input v-model.trim="form.database_username" @input="resetDatabaseVerification" required placeholder="gmha"></label><label>数据库密码<input v-model="form.database_password" @input="resetDatabaseVerification" type="password" :placeholder="form.database_password_set ? '已配置；留空表示保持原密码' : '请输入数据库密码'" autocomplete="new-password"></label><label v-if="form.database_driver==='postgres'">SSL 模式<select v-model="form.database_ssl_mode" @change="resetDatabaseVerification"><option value="disable">disable</option><option value="require">require</option><option value="verify-ca">verify-ca</option><option value="verify-full">verify-full</option></select></label>
               </div>
-              <details class="manager-advanced-config"><summary>服务监听与路径高级配置</summary><div class="manager-form-fields"><label>HTTP 监听<input v-model.trim="form.listen_http"></label><label>gRPC 监听<input v-model.trim="form.listen_grpc"></label><label>Manager HTTP 地址<input v-model.trim="form.manager_http_addr"></label><label>Manager gRPC 地址<input v-model.trim="form.manager_grpc_addr"></label><label>Agent 二进制路径<input v-model.trim="form.agent_binary_path"></label><label>SSH 公钥路径<input v-model.trim="form.manager_public_key"></label></div></details>
+              <details class="manager-advanced-config"><summary>服务监听与路径高级配置</summary><div class="manager-form-fields"><label>HTTP 监听<input v-model.trim="form.listen_http"></label><label>gRPC 监听<input v-model.trim="form.listen_grpc"><small>auto:9100 按受管机路由动态监听，自动修复离线 Agent 的心跳地址。</small></label><label>Manager HTTP 地址<input v-model.trim="form.manager_http_addr"></label><label>Manager gRPC 地址<input v-model.trim="form.manager_grpc_addr"></label><label>Agent 二进制路径<input v-model.trim="form.agent_binary_path"></label><label>SSH 公钥路径<input v-model.trim="form.manager_public_key"></label></div></details>
             </div>
             <footer><span>{{ databaseChanged ? '参数已变化，请先检测连接。' : '当前配置可以直接保存。' }}</span><div><button type="button" class="secondary" :disabled="databaseTesting || !!busy" @click="testDatabase">{{ databaseTesting ? '检测中…' : '检测连接' }}</button><button class="primary" :disabled="!!busy || !canSaveDatabase">{{ busy==='save-runtime' ? '保存中…' : '保存配置' }}</button></div></footer>
           </form>
           <section class="panel manager-wal-panel">
-            <header><div><span>SQLITE WAL MAINTENANCE</span><h3>WAL 空间清理</h3><p>对当前运行中的元数据库执行安全 checkpoint，并尝试截断 WAL 文件。</p></div><strong :class="walStatus.supported ? 'ready' : 'unavailable'">{{ walLoading ? '读取中' : walStatus.supported ? (walStatus.journal_mode || 'wal').toUpperCase() : '不可用' }}</strong></header>
+            <header><div><span>SQLITE WAL MAINTENANCE</span><h3>WAL 空间管理</h3><p>设置日志自动回收阈值，或立即手动清理。</p></div><strong :class="walStatus.supported ? 'ready' : 'unavailable'">{{ walLoading ? '读取中' : walStatus.supported ? (walStatus.journal_mode || 'wal').toUpperCase() : '不可用' }}</strong></header>
             <div class="manager-wal-stats">
               <article><small>主数据库</small><b>{{ formatStorageBytes(walStatus.database_bytes) }}</b><span :title="walStatus.database_path">{{ walStatus.database_path || '当前数据库未提供本地路径' }}</span></article>
-              <article><small>WAL 日志</small><b :class="{warning:walStatus.wal_bytes > 1024*1024*1024}">{{ formatStorageBytes(walStatus.wal_bytes) }}</b><span>{{ walStatus.wal_bytes > 1024*1024*1024 ? '建议立即检查并清理' : '当前占用处于可控范围' }}</span></article>
+              <article><small>WAL 日志</small><b :class="{warning:walDue}">{{ formatStorageBytes(walStatus.wal_bytes) }}</b><span>{{ walDue ? '达到阈值，等待回收' : '当前文件大小' }}</span></article>
               <article><small>共享内存索引</small><b>{{ formatStorageBytes(walStatus.shm_bytes) }}</b><span>随 WAL 索引规模变化</span></article>
+            </div>
+            <div v-if="walStatus.supported && walSteps.length" class="wal-policy">
+              <div class="wal-policy-row">
+                <label for="wal-limit">自动回收阈值</label>
+                <output for="wal-limit">{{ limitLabel(walLimit) }}</output>
+              </div>
+              <input id="wal-limit" type="range" min="0" :max="walSteps.length-1" step="1"
+                :value="walIndex" :aria-valuetext="limitLabel(walLimit)" :disabled="!!busy" @input="selectLimit">
+              <div class="wal-scale" aria-hidden="true"><span>不留 WAL</span><span>64 MB</span><span>1 GB</span><span>16 GB</span><span>无限制</span></div>
+              <p v-if="walLimit === 0">每 5 秒尝试清零，写入期间仍会产生 WAL。频繁回收会增加磁盘 I/O。</p>
+              <p v-else-if="walLimit === -1">关闭按大小自动回收，SQLite 仍会执行常规检查点。</p>
+              <p v-else>每 5 秒检查一次，达到 {{ limitLabel(walLimit) }} 时尝试将已提交数据写回主库并清零。大事务或长时间读取可能使文件暂时超出阈值。</p>
+              <div class="wal-policy-row">
+                <span>{{ walStatus.pending ? '已保存，等待应用' : '当前生效' }} · {{ limitLabel(walStatus.limit_bytes) }}</span>
+                <button type="button" class="primary" :disabled="!!busy || walLoading || walLimit === walStatus.limit_bytes" @click="saveWALLimit">{{ busy === 'wal-limit' ? '保存中…' : '保存阈值' }}</button>
+              </div>
+              <p v-if="walStatus.auto_error" role="alert">自动回收受阻 · {{ walStatus.auto_error }}</p>
+              <p v-else-if="walStatus.waiting" role="status">等待数据库事务结束，每 5 秒自动重试{{ walStatus.pending ? '应用新阈值' : '回收 WAL' }}。</p>
+              <p v-else-if="walStatus.last_cleanup && !walStatus.pending && !walDue" role="status">最近一次自动回收完成于 {{ new Date(walStatus.last_cleanup).toLocaleString() }}</p>
             </div>
             <footer><span>{{ walStatus.supported ? '清理不会直接删除 WAL；SQLite 会先合并已提交页面。活跃长事务可能使本次清理无法完成。' : (walStatus.reason || '仅当前运行中的 SQLite WAL 模式支持此操作。') }}</span><div><button type="button" class="secondary" :disabled="walLoading || !!busy" @click="loadWALStatus(false)">刷新占用</button><button type="button" class="danger-button" :disabled="walLoading || !!busy || !walStatus.supported" @click="cleanWAL">{{ busy==='clean-wal' ? '正在清理 WAL…' : '一键清理 WAL' }}</button></div></footer>
           </section>

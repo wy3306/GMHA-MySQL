@@ -22,6 +22,7 @@ type performanceLeaf struct {
 
 func normalizePerformanceSamples(status hbdomain.LatestStatus, metrics []dynamicdomain.MetricResult, receivedAt time.Time) []hbdomain.MetricSample {
 	out := make([]hbdomain.MetricSample, 0, len(metrics)*2)
+	abnormal := heartbeatIsAbnormal(status)
 	for _, metric := range metrics {
 		at := metric.CollectedAt.UTC()
 		if at.IsZero() {
@@ -36,7 +37,7 @@ func normalizePerformanceSamples(status hbdomain.LatestStatus, metrics []dynamic
 			AgentID: status.AgentID, MachineID: status.MachineID, ClusterID: status.ClusterID,
 			Scope: scope, Category: metric.Category, MetricName: metric.Name,
 			Instance: instance, Labels: performanceCloneLabels(metric.Labels), ValueType: metric.ValueType,
-			Value: metric.Value, Success: metric.Success, HeartbeatAbnormal: heartbeatIsAbnormal(status), Error: metric.Error, CollectedAt: at,
+			Value: metric.Value, Success: metric.Success, HeartbeatAbnormal: abnormal, Error: metric.Error, CollectedAt: at,
 		}
 		if number, ok := performanceNumber(metric.Value); ok {
 			base.NumericValue = numberPointer(number)

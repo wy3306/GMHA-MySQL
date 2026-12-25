@@ -1036,3 +1036,18 @@ func TestAIWorkflowPostconditionsUseFreshMonitoringFacts(t *testing.T) {
 		t.Fatalf("task success bypassed monitoring verification: %v %q", verified, reason)
 	}
 }
+
+func TestAIOverviewDetectsWrongStateDirectory(t *testing.T) {
+	repo := &memoryAIRepository{}
+	service := newTestAIService(t, repo)
+	p, err := service.SaveProvider(context.Background(), aidomain.Provider{Type: "deepseek", Name: "DS", BaseURL: "https://api.deepseek.com", Model: "deepseek-flash", APIKey: "sample-key", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.recordProviderTest(context.Background(), p.ID, nil)
+	other := newTestAIService(t, repo)
+	view, err := other.Overview(context.Background())
+	if err != nil || view.Providers[0].LastStatus != "failed" || !strings.Contains(view.Providers[0].LastError, "解密") {
+		t.Fatalf("expected credential failure: %v", err)
+	}
+}

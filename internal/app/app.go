@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"gmha/internal/routehint"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +82,9 @@ func New(cfg Config) (*App, error) {
 	clusterRepo := sqliteinfra.NewClusterRepository(store)
 	agentRepo := sqliteinfra.NewAgentRepository(store)
 	heartbeatRepo := sqliteinfra.NewHeartbeatRepository(store)
+	if dialect == sqliteinfra.DialectSQLite {
+		heartbeatRepo.EnableRecentTrends()
+	}
 	recoveryRepo := sqliteinfra.NewRecoveryRepository(store)
 	machineInfoRepo := sqliteinfra.NewMachineInfoRepository(store)
 	staticInfoRepo := sqliteinfra.NewStaticInfoRepository(store)
@@ -136,6 +140,10 @@ func New(cfg Config) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := recoveryRepo.TrackManualTasks(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := backupRepo.Migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -188,7 +196,13 @@ func New(cfg Config) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	routeKey, err := routehint.LoadKey(managerStateDirectory(cfg))
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load Manager route key: %w", err)
+	}
 	renderer := renderinfra.NewRenderer()
+	renderer.RoutePublicKey = routehint.Public(routeKey)
 	renderLoader := renderinfra.NewLoader("configs")
 	renderEngine := renderinfra.NewEngine()
 
@@ -203,6 +217,7 @@ func New(cfg Config) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	heartbeatService.compactHistory = dialect == sqliteinfra.DialectSQLite
 	alertService := NewAlertService(alertRepo)
 	alertService.ConfigureAccountRecipients(accountService)
 	if err := alertService.EnsureDefaults(context.Background()); err != nil {
@@ -287,6 +302,7 @@ func New(cfg Config) (*App, error) {
 	createMySQLUninstallTask := taskusecase.NewCreateMySQLUninstallTaskUsecase(machineRepo, agentRepo, mysqlInstanceRepo)
 	createMySQLTopologyTask := taskusecase.NewCreateMySQLTopologyTaskUsecase(machineRepo, agentRepo, mysqlInstanceRepo)
 	taskService := NewTaskService(taskdomain.Repository(taskRepo), createExecTask, createCollectTask, createStaticTask, createMySQLInstallTask, createMySQLUninstallTask, createMySQLTopologyTask, machineInfoRepo, staticInfoRepo, machineRepo, mysqlInstanceRepo)
+	heartbeatService.tasks = taskService
 	mysqlService := NewMySQLService(mysqlInstanceRepo, machinedomain.Repository(machineRepo), heartbeatService, mysqlAccountPresetRepo)
 	histogramService := NewHistogramService(mysqlInstanceRepo, machinedomain.Repository(machineRepo), mysqlAccountPresetRepo)
 	binlogAnalysisService := NewBinlogAnalysisService(mysqlInstanceRepo, machinedomain.Repository(machineRepo), mysqlAccountPresetRepo)
@@ -295,6 +311,8 @@ func New(cfg Config) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	sqlDiagnosticService.compactDigests = dialect == sqliteinfra.DialectSQLite
+	sqlDiagnosticService.tasks = taskService
 	sqlDiagnosticService.Start()
 	haService := NewHAService(haRepo, machinedomain.Repository(machineRepo), mysqlInstanceRepo, mysqlAccountPresetRepo)
 	haService.ConfigureArchitectureExecutor(taskService)
@@ -305,6 +323,9 @@ func New(cfg Config) (*App, error) {
 		return nil, err
 	}
 	clusterService := NewClusterService(clusterRepo)
+	recoveryService.routeKey = routeKey
+	recoveryService.tasks = taskService
+	_, recoveryService.httpPort = SplitManagerHTTPAddr(cfg.ManagerHTTPAddr)
 	agentService := NewAgentService(agentRepo, machineRepo, sshClient, heartbeatService, recoveryService, installAgent, upgradeAgent, uninstallAgent, taskService, mysqlService, cfg.AgentBinaryPath, cfg.ManagerHTTPAddr, cfg.ManagerGRPCAddr)
 	agentService.SetCredentialRepository(credentialRepo)
 	machineService := NewMachineService(onboard, machineRepo, clusterRepo, credentialRepo, machineInfoRepo, staticInfoRepo, recoveryRepo, sshClient, agentService, taskService)
@@ -340,6 +361,11 @@ func New(cfg Config) (*App, error) {
 	}
 	aiService.ConfigurePlatformContext(haService, backupService)
 	aiService.ConfigureClusterOperations(clusterUpgradeService)
+	if err := databaseMaintenance.initWALPolicy(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	haService.alerts = alertService
 	haService.StartTopologyRecovery()
 	return &App{
 		db:                    db,

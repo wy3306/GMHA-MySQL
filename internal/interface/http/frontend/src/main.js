@@ -1,3 +1,4 @@
+import AgentPackages, {compatibleAgentPackage} from './agent-packages.js'
 // 页面模板定义在本文件中，因此使用包含运行时模板编译器的 Vue 构建版本。
 import { computed, createApp, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue/dist/vue.esm-bundler.js'
 import './style.css'
@@ -19,11 +20,12 @@ import AlertManagement from './alert-management.js'
 import SQLDiagnostics from './sql-diagnostics.js'
 import FlameGraphPanel from './flamegraph-panel.js'
 import MemoryAnalysisPanel from './memory-analysis-panel.js'
+import ReleasePanel from './release-panel.js'
 import ManagerConsole from './manager-console.js'
 import AIAutomation from './ai-automation.js'
 import AccountManagement from './account-management.js'
 import { isValidMGRMemberCount, mgrMemberRequirement } from './mgr-architecture.js'
-import { mergeTaskSummary } from './task-state-sync.js'
+import { mergeTaskSummary, taskTiming, taskPageAfterLoad } from './task-state-sync.js'
 import { createMySQLParameterCatalog, mysqlParameterIsDynamic } from './mysql-parameter-catalog.js'
 import './instance-management.css'
 import './online-ddl-management.css'
@@ -61,36 +63,36 @@ import './viewport-density.css'
 import './account-management.css'
 import './platform-ui.css'
 
+import { canOpenPage, filterNavigation } from './console-navigation.js'
+import ConsoleIcon from './console-icon.js'
+import './console.css'
+import './agent-fleet.css'
+import './task-center.css'
+
 const navGroups = [
-  { title: '工作台', icon: '▦', items: [{ id: 'overview', icon: '•', label: '运行概览' }] },
-  { title: '资源管理', icon: '▣', items: [
-    { id: 'machines', icon: '▣', label: '机器与凭证' },
-    { id: 'agents', icon: '◉', label: 'Agent 管理' }
+  { title: '工作台', items: [
+    { id: 'overview', label: '运行概览' },
+    { id: 'alerts', label: '告警中心' },
+    { id: 'tasks', label: '任务中心' }
   ] },
-  { title: '集群运维', icon: '◇', items: [
-    { id: 'clusters', icon: '◇', label: '集群列表' },
-    { id: 'automation', icon: '⚙', label: '集群自动化' }
+  { title: '资源与集群', items: [
+    { id: 'machines', label: '机器与凭证' },
+    { id: 'agents', label: 'Agent 管理' },
+    { id: 'clusters', label: '集群列表' },
+    { id: 'packages', label: '安装包管理' }
   ] },
-  { title: '数据库管理', icon: '▤', items: [
-    { id: 'packages', icon: '⬒', label: '安装包管理' }
+  { title: '自动化运维', items: [
+    { id: 'automation', label: '集群自动化' },
+    { id: 'ai-automation', label: 'AI 运维中心' }
   ] },
-  { title: '告警管理', icon: '!', items: [
-    { id: 'alerts', icon: '!', label: '告警中心' }
+  { title: '平台管理', items: [
+    { id: 'manager', label: 'Manager 控制台' },
+    { id: 'accounts', label: '平台账号', adminOnly: true }
   ] },
-  { title: 'AI 与自动化', icon: '✦', items: [
-    { id: 'ai-automation', icon: '✦', label: 'AI 运维中心' }
+  { title: '帮助与文档', items: [
+    { id: 'manual', label: '使用手册' },
+    { id: 'api-docs', label: 'API 调用文档' }
   ] },
-  { title: '平台运维', icon: '✓', items: [
-    { id: 'tasks', icon: '✓', label: '任务中心' },
-    { id: 'manager', icon: '•', label: 'Manager 控制台' }
-  ] },
-  { title: '账号管理', icon: '♙', adminOnly: true, items: [
-    { id: 'accounts', icon: '♙', label: '平台账号' }
-  ] },
-  { title: '帮助与文档', icon: '?', items: [
-    { id: 'manual', icon: '▱', label: '使用手册' },
-    { id: 'api-docs', icon: '{ }', label: 'API 调用文档' }
-  ] }
 ]
 
 const UserManual = defineAsyncComponent(() => import('./documentation.js').then(module => module.UserManual))
@@ -175,9 +177,23 @@ const performanceFallbackCatalog = [
 }))
 
 createApp({
-  components: { InstanceManagement, AlertManagement, SQLDiagnostics, FlameGraphPanel, MemoryAnalysisPanel, ManagerConsole, AIAutomation, AccountManagement, UserManual, APIDocumentation },
+  components: {AgentPackages, ReleasePanel, ConsoleIcon, InstanceManagement, AlertManagement, SQLDiagnostics, FlameGraphPanel, MemoryAnalysisPanel, ManagerConsole, AIAutomation, AccountManagement, UserManual, APIDocumentation },
   setup() {
     const active = ref('overview')
+    const menuOpen = ref(false)
+    function resetDesktopMenu() {
+      if (window.innerWidth > 900) menuOpen.value = false
+    }
+    onMounted(() => window.addEventListener('resize', resetDesktopMenu))
+    onUnmounted(() => window.removeEventListener('resize', resetDesktopMenu))
+    const menuSearch = ref(null)
+    const menuTrigger = ref(null)
+    const menuQuery = ref('')
+    const showPassword = ref(false)
+    function toggleMenu() {
+      menuOpen.value = !menuOpen.value
+      requestAnimationFrame(() => (menuOpen.value ? menuSearch : menuTrigger).value?.focus())
+    }
     const expandedNav = ref(Object.fromEntries(navGroups.map(group => [group.title, true])))
     const loading = ref(false)
     const error = ref('')
@@ -595,13 +611,25 @@ createApp({
       return { id: '', name: '', machine_id: '', port: 3306, backup_type: 'full', weekday_backup_types: {'0':'full','1':'incremental','2':'incremental','3':'incremental','4':'incremental','5':'full','6':'full'}, disk_usage_threshold: 95, schedule_type: 'weekly', weekdays: [1,2,3,4,5], interval_minutes: 1440, start_at: start.toISOString().slice(0,16), retry_count: 5, retry_interval_seconds: 60, include_binlog: true, backup_location: '/data/gmha/backups', mysql_user: 'backup', mysql_password: '', enabled: true }
     }
 
-    const navigationPermissions = { overview: 'overview.view', machines: 'resources.manage', agents: 'resources.manage', clusters: 'clusters.manage', automation: 'clusters.manage', packages: 'database.manage', alerts: 'alerts.manage', 'ai-automation': 'automation.manage', tasks: 'tasks.manage', manager: 'platform.manage', manual: 'overview.view', 'api-docs': 'overview.view', accounts: 'accounts.manage' }
     const hasPermission = permission => authUser.value?.role === 'admin' || authUser.value?.permissions?.includes('*') || authUser.value?.permissions?.includes(permission)
     const safeApi = (permission, path, fallback) => hasPermission(permission) ? api(path) : Promise.resolve(fallback)
-    const visibleNavGroups = computed(() => navGroups.map(group => ({ ...group, items: group.items.filter(item => hasPermission(navigationPermissions[item.id] || 'overview.view')) })).filter(group => group.items.length && (!group.adminOnly || authUser.value?.role === 'admin')))
-    const current = computed(() => navGroups.flatMap(group => group.items).find(item => item.id === active.value) || { label: '运行概览' })
+    const canNavigate = id => canOpenPage(id, authUser.value)
+    const visibleNavGroups = computed(() =>
+      filterNavigation(navGroups, menuQuery.value, authUser.value?.role === 'admin', canNavigate))
+    function openFirstMatch(event) {
+      if (event.isComposing || event.keyCode === 229) return
+      const item = visibleNavGroups.value[0]?.items[0]
+      if (item && menuQuery.value.trim()) chooseNavigation(item.id)
+    }
+    const current = computed(() => navGroups.flatMap(group => group.items).find(item => item.id === active.value) || { label: active.value === 'mysql' ? 'MySQL 实例' : '暂无可用菜单' })
     function toggleNavGroup(title) { expandedNav.value[title] = !expandedNav.value[title] }
     function chooseNavigation(id) {
+      if (!canNavigate(id)) return
+      detailRequest++
+      menuQuery.value = ''
+      if (menuOpen.value) toggleMenu()
+      const group = navGroups.find(group => group.items.some(item => item.id === id))
+      if (group) expandedNav.value[group.title] = true
       if (selectedClusterDetail.value) closeClusterDetail()
       if (selectedTaskDetail.value) clearTaskDetail()
       active.value = id
@@ -625,11 +653,14 @@ createApp({
         failedTasks: Number(data.value.taskStats?.failed || 0)
       }
     })
+    const overviewReady = ref(false)
     const overviewHealth = computed(() => {
       const stats = overviewStats.value
-      if (!data.value.manager.running) return { tone: 'critical', label: '控制面不可用', detail: 'Manager 状态检查未通过，请优先恢复管理服务。' }
+      if (!overviewReady.value) return { tone: 'pending', label: loading.value ? '正在获取运行状态' : '运行状态待确认', detail: loading.value ? '正在读取组件与资源信息。' : '未能获取运行数据，请刷新重试。' }
+      if (canNavigate('manager') && !data.value.manager.running) return { tone: 'critical', label: '控制面不可用', detail: 'Manager 状态检查未通过，请优先恢复管理服务。' }
       if (stats.abnormalAgents || stats.abnormalInstances) return { tone: 'warning', label: '存在运行异常', detail: `${stats.abnormalAgents} 个 Agent、${stats.abnormalInstances} 个实例需要处理。` }
       if (stats.agents && stats.onlineAgents < stats.agents) return { tone: 'warning', label: '运行状态待确认', detail: `${stats.agents - stats.onlineAgents} 个 Agent 尚未建立有效心跳，关联实例状态可能不是最新值。` }
+      if (!canNavigate('manager') || !canNavigate('machines') || !canNavigate('packages')) return { tone: 'pending', label: '部分运行状态可见', detail: '仅显示当前账号有权查看的组件和资源。' }
       if (!stats.machines) return { tone: 'pending', label: '等待资源接入', detail: 'Manager 已就绪，可开始纳管机器并部署 Agent。' }
       return { tone: 'healthy', label: '平台运行正常', detail: '控制面与已上报资源未发现运行异常。' }
     })
@@ -640,28 +671,36 @@ createApp({
         { label: '机器与 Agent', value: `${stats.onlineAgents} / ${stats.agents} 在线`, detail: stats.abnormalAgents ? `${stats.abnormalAgents} 个 Agent 离线或异常` : stats.pendingAgents ? `${stats.pendingAgents} 个 Agent 等待有效心跳` : `${stats.machines} 台受管机器`, tone: stats.agents && stats.onlineAgents < stats.agents ? 'warning' : stats.agents ? 'healthy' : 'pending', target: 'agents' },
         { label: 'MySQL 实例', value: `${stats.healthyInstances} / ${stats.instances} 正常`, detail: stats.abnormalInstances ? `${stats.abnormalInstances} 个实例无法确认运行` : '实例心跳与 Agent 连通性联合判定', tone: stats.abnormalInstances ? 'warning' : stats.instances ? 'healthy' : 'pending', target: 'clusters' },
         { label: '自动化任务', value: `${stats.runningTasks} 个执行中`, detail: stats.failedTasks ? `累计 ${stats.failedTasks} 个失败任务` : '当前没有失败任务', tone: stats.failedTasks ? 'warning' : stats.runningTasks ? 'running' : 'healthy', target: 'tasks' }
-      ]
+      ].filter(item => canNavigate(item.target === 'clusters' ? 'packages' : item.target))
     })
     const metrics = computed(() => [
-      { label: '受管机器', value: overviewStats.value.machines, hint: `${data.value.clusters.length} 个集群`, tone: 'blue' },
-      { label: '在线 Agent', value: overviewStats.value.onlineAgents, hint: `共 ${overviewStats.value.agents} 个 Agent`, tone: overviewStats.value.abnormalAgents ? 'red' : 'green' },
-      { label: '健康实例', value: overviewStats.value.healthyInstances, hint: `共 ${overviewStats.value.instances} 个实例`, tone: overviewStats.value.abnormalInstances ? 'red' : 'green' },
-      { label: '运行中任务', value: overviewStats.value.runningTasks, hint: `全部 ${Number(data.value.taskStats?.all || 0)} 个任务`, tone: overviewStats.value.runningTasks ? 'amber' : 'blue' }
-    ])
+      { label: '受管机器', icon: 'machines', value: overviewStats.value.machines, hint: canNavigate('clusters') ? `${data.value.clusters.length} 个集群` : '已纳管', tone: 'blue' },
+      { label: '在线 Agent', icon: 'agents', value: overviewStats.value.onlineAgents, hint: `共 ${overviewStats.value.agents} 个 Agent`, tone: overviewStats.value.abnormalAgents ? 'red' : 'green' },
+      { label: '健康实例', icon: 'database', value: overviewStats.value.healthyInstances, hint: `共 ${overviewStats.value.instances} 个实例`, tone: overviewStats.value.abnormalInstances ? 'red' : 'green' },
+      { label: '运行中任务', icon: 'tasks', value: overviewStats.value.runningTasks, hint: `全部 ${Number(data.value.taskStats?.all || 0)} 个任务`, tone: overviewStats.value.runningTasks ? 'amber' : 'blue' }
+    ].filter(item => canNavigate(item.icon === 'database' ? 'packages' : item.icon)))
     const unifiedTasks = computed(() => asList(data.value.tasks, 'tasks'))
     const recentTasks = computed(() => recentTaskItems.value)
-    const filteredTasks = computed(() => unifiedTasks.value.filter(item => {
-      const status = String(item.Status || item.status || '').toLowerCase()
-      const statusMatch = taskFilter.value === 'all' ||
-        (taskFilter.value === 'running' && ['pending', 'sent', 'running'].includes(status)) ||
-        (taskFilter.value === 'success' && ['success', 'completed', 'succeeded'].includes(status)) ||
-        (taskFilter.value === 'failed' && ['failed', 'error', 'suppressed'].includes(status)) ||
-        (taskFilter.value === 'skipped' && status === 'skipped')
-      const typeMatch = taskTypeFilter.value === 'all' || String(item.Type || item.type || '').toLowerCase() === taskTypeFilter.value
-      const keyword = taskKeyword.value.toLowerCase()
-      const text = [item.ID, item.id, item.Type, item.type, taskTitle(item), item.MachineID, item.machine_id, item.Target, item.target].filter(Boolean).join(' ').toLowerCase()
-      return statusMatch && typeMatch && (!keyword || text.includes(keyword))
-    }))
+    // Search, status and pagination share one authoritative server result.
+    const filteredTasks = unifiedTasks
+    const taskTabs = [['all','全部'],['pending','等待中'],['executing','执行中'],['failed','失败'],['success','成功'],['skipped','已跳过']]
+    const taskAuto = ref(true), taskBusy = ref(false), taskUpdated = ref(0), taskListError = ref('')
+    const taskFiltered = computed(() => taskKeyword.value.trim() || taskTypeFilter.value !== 'all' || taskFilter.value !== 'all')
+    const taskDeleting = ref(false)
+    let taskRequest = 0, detailRequest = 0, taskController
+    function resetTaskFilters() {
+      taskFilter.value = taskTypeFilter.value = 'all'
+      taskKeyword.value = ''
+    }
+    function updateTaskList(result, stats) {
+      data.value.tasks = asList(result, 'tasks')
+      data.value.taskStats = stats || data.value.taskStats
+      taskTotal.value = Number(result?.total ?? data.value.tasks.length)
+      const allowed = new Set(data.value.tasks.filter(canDeleteTask).map(row => row.ID || row.id))
+      selectedTaskIDs.value = selectedTaskIDs.value.filter(id => allowed.has(id))
+      taskUpdated.value = Date.now()
+      taskListError.value = ''
+    }
     function taskListPath() {
       const query = new URLSearchParams({ page: String(taskPage.value), page_size: String(taskPageSize.value) })
       if (taskFilter.value !== 'all') query.set('status', taskFilter.value)
@@ -670,16 +709,25 @@ createApp({
       return `/tasks?${query}`
     }
     async function loadTaskPage() {
+      clearTimeout(taskFilterTimer)
+      const request = ++taskRequest
+      taskController?.abort()
+      const { signal } = taskController = new AbortController()
+      taskBusy.value = true
       try {
-        const result = await api(taskListPath())
-        data.value.tasks = asList(result, 'tasks')
-        taskTotal.value = Number(result?.total || data.value.tasks.length)
-        selectedTaskIDs.value = selectedTaskIDs.value.filter(id => data.value.tasks.some(item => (item.ID || item.id) === id))
-      } catch (err) { error.value = err.message }
+        const [result, stats] = await Promise.all([api(taskListPath(), { signal }), api('/tasks?stats=true', { signal })])
+        if (request !== taskRequest) return
+        const page = taskPageAfterLoad(taskPage.value, taskPageSize.value, result.total ?? 0)
+        if (page !== taskPage.value) { taskPage.value = page; return loadTaskPage() }
+        updateTaskList(result, stats)
+      } catch (err) {
+        if (request === taskRequest && !signal.aborted) taskListError.value = err.message
+      } finally { if (request === taskRequest) taskBusy.value = false }
     }
     async function changeTaskPage(next) {
       const totalPages = Math.max(1, Math.ceil(taskTotal.value / taskPageSize.value))
       if (next < 1 || next > totalPages || next === taskPage.value) return
+      selectedTaskIDs.value = []
       taskPage.value = next
       await loadTaskPage()
     }
@@ -706,7 +754,7 @@ createApp({
         if ((taskObject()?.ID || taskObject()?.id) === id) clearTaskDetail()
         if (taskPage.value > 1 && data.value.tasks.length <= 1) taskPage.value -= 1
         notice.value = `任务记录 ${id} 已删除。`
-        await refresh()
+        await loadTaskPage()
       } catch (err) { notice.value = ''; error.value = err.message }
     }
     function toggleTaskSelection(item) {
@@ -719,7 +767,8 @@ createApp({
       selectedTaskIDs.value = ids.length && ids.every(id => selectedTaskIDs.value.includes(id)) ? [] : ids
     }
     async function deleteTaskRecords(scope = 'selected') {
-	  const allRecords = scope === 'all'
+	  if (taskDeleting.value || taskBusy.value || taskListError.value) return
+      const allRecords = scope === 'all'
 	  const allFiltered = scope === 'filtered'
 	  const count = allRecords ? Number(data.value.taskStats?.all || taskTotal.value) : allFiltered ? taskTotal.value : selectedTaskIDs.value.length
       if (!count) { error.value = '请先选择需要清理的已完成任务。'; return }
@@ -728,12 +777,22 @@ createApp({
 	  if (!confirm(`确认清理${label}？\n父任务下的执行子任务、步骤和日志会一并删除，此操作不可恢复。${activeHint}`)) return
 	  error.value = ''
 	  notice.value = ''
+      taskDeleting.value = true
       try {
-		const result = await api('/tasks', { method: 'DELETE', body: JSON.stringify({ task_ids: allRecords || allFiltered ? [] : selectedTaskIDs.value, all: allRecords, all_filtered: allFiltered, keyword: allRecords ? '' : taskKeyword.value.trim(), status: allRecords ? 'all' : taskFilter.value, type: allRecords ? 'all' : taskTypeFilter.value }) })
+        const result = await api('/tasks', { method: 'DELETE', body: JSON.stringify({ task_ids: allRecords || allFiltered ? [] : selectedTaskIDs.value, all: allRecords, all_filtered: allFiltered, keyword: allRecords ? '' : taskKeyword.value.trim(), status: allRecords ? 'all' : taskFilter.value, type: allRecords ? 'all' : taskTypeFilter.value }) })
         selectedTaskIDs.value = []
+        if (allRecords || allFiltered) taskPage.value = 1
+        const removed = new Set((result.items || []).filter(row => !row.error).map(row => row.task_id))
+        recentTaskItems.value = recentTaskItems.value.filter(item => !removed.has(item.ID || item.id))
+        const failures = (result.items || []).filter(row => row.error && !/cannot be deleted before completion|仍在等待或执行/.test(row.error))
 		notice.value = `已清理 ${result.deleted || 0} 条任务记录${result.failed ? `，安全保留 ${result.failed} 条仍在执行或尚未结束的任务` : ''}。`
-        await refresh()
+        if (failures.length) {
+          notice.value = `已清理 ${result.deleted || 0} 条，保留 ${result.failed} 条。`
+          error.value = failures[0].error
+        }
+        await loadTaskPage()
       } catch (err) { notice.value = ''; error.value = err.message }
+      finally { taskDeleting.value = false }
     }
     const selectedTaskEvents = computed(() => {
       const events = taskEvents(selectedTaskFlowDetail.value || selectedTaskDetail.value)
@@ -741,6 +800,17 @@ createApp({
       if (!stepID) return events
       const matched = events.filter(event => (event.StepID || event.step_id) === stepID)
       return matched.length ? matched : []
+    })
+    const taskFailure = computed(() => {
+      if (!['failed','error'].includes(state(taskObject()?.Status || taskObject()?.status))) return ''
+      const flows = taskFlowDetails()
+      for (const flow of [...flows.slice(1), flows[0]]) {
+        const failed = taskSteps(flow).find(step => ['failed','error'].includes(state(step.Status || step.status)))
+        const log = taskEvents(flow).find(event => state(event.EventType || event.event_type) === 'error')
+        const cause = failed?.Message || failed?.message || log?.Content || log?.content
+        if (cause) return safeLog(cause).slice(0, 300)
+      }
+      return '未返回错误信息，请核对执行节点和日志。'
     })
     let taskRefreshTimer = null
     let taskDetailRefreshing = false
@@ -934,8 +1004,8 @@ createApp({
       const task = { ...item, Type: 'agent_recovery', Status: status, ProgressPercent: completed || failed ? 100 : 50, StartedAt: item?.created_at || item?.CreatedAt, FinishedAt: completed || failed ? (item?.updated_at || item?.UpdatedAt) : '' }
       const steps = [
         { id: `${task.id || task.ID}-request`, step_name: 'manual_recovery_request', status: 'success', message: '已接受手动拉起请求', started_at: task.StartedAt, finished_at: task.StartedAt },
-        { id: `${task.id || task.ID}-start`, step_name: 'start_agent', status: stepStatus(completed || failed), message: failed ? 'Agent 拉起未完成' : completed ? 'Agent 服务已拉起' : '正在通过 SSH 拉起 Agent 服务', started_at: task.StartedAt, finished_at: task.FinishedAt },
-        { id: `${task.id || task.ID}-heartbeat`, step_name: 'wait_heartbeat', status: stepStatus(completed), message: failed ? (item?.last_error || item?.LastError || '等待 Agent 心跳超时') : completed ? '已收到 Agent 心跳，恢复完成' : '等待 Agent 心跳回连', started_at: task.StartedAt, finished_at: task.FinishedAt }
+        { id: `${task.id || task.ID}-start`, step_name: 'start_agent', status: stepStatus(completed || failed), message: failed ? 'Agent 拉起未完成' : completed ? 'Agent 服务已拉起' : '正在校验 SSH、回连地址和 Agent 服务', started_at: task.StartedAt, finished_at: task.FinishedAt },
+        { id: `${task.id || task.ID}-heartbeat`, step_name: 'wait_heartbeat', status: stepStatus(completed), message: failed ? (item?.last_error || item?.LastError || '等待 Agent 心跳或任务通道超时') : completed ? '已验证 Agent 新心跳和任务通道' : '等待 Agent 新心跳和任务通道', started_at: task.StartedAt, finished_at: task.FinishedAt }
       ]
       const error = item?.last_error || item?.LastError
       return { task, steps, events: error ? [{ id: `${task.id || task.ID}-error`, event_type: 'error', content: error, created_at: task.FinishedAt || task.StartedAt }] : [], machine_ip: item?.machine_ip || item?.MachineIP }
@@ -945,27 +1015,34 @@ createApp({
       const id = embeddedTask?.ID || embeddedTask?.id || item?.ID || item?.id
       if (!id) return
       error.value = ''
+      const version = ++detailRequest
       const context = currentTaskReturnContext(item)
       if (item?.recovery_task || String(item?.type || item?.Type).toLowerCase() === 'agent_recovery') { showTaskDetail(recoveryTaskDetail(item), context); return }
       if (embeddedTask && (Array.isArray(item?.steps) || Array.isArray(item?.Steps))) { showTaskDetail(item, context); return }
-      try { showTaskDetail(await api(`/tasks?id=${encodeURIComponent(id)}`), context) } catch (err) { if (item?._related) taskDetailStack.value.pop(); error.value = err.message }
+      try {
+        const result = await api(`/tasks?id=${encodeURIComponent(id)}`)
+        if (version === detailRequest) showTaskDetail(result, context)
+      } catch (err) { if (version !== detailRequest) return; if (item?._related) taskDetailStack.value.pop(); error.value = err.message }
     }
     async function refreshSelectedTaskDetail(silent = false) {
       const id = taskObject()?.ID || taskObject()?.id
-      if (!id || taskDetailRefreshing) return
+      if (!id || taskDetailRefreshing || (silent && document.hidden)) return
+      const version = detailRequest
       taskDetailRefreshing = true
       try {
         if (String(taskObject()?.Type || taskObject()?.type).toLowerCase() === 'agent_recovery') {
           const tasks = asList(await api('/agents/recovery-tasks'), 'tasks')
           const task = tasks.find(entry => (entry.id || entry.ID) === id)
-          if (task) applyTaskDetail(recoveryTaskDetail({ ...task, recovery_task: true }), true)
+          if (task && version === detailRequest) applyTaskDetail(recoveryTaskDetail({ ...task, recovery_task: true }), true)
           return
         }
-        applyTaskDetail(await api(`/tasks?id=${encodeURIComponent(id)}`), true)
+        const result = await api(`/tasks?id=${encodeURIComponent(id)}`)
+        if (version === detailRequest) applyTaskDetail(result, true)
       } catch (err) { if (!silent) error.value = err.message }
       finally { taskDetailRefreshing = false }
     }
     function clearTaskDetail() {
+      detailRequest++
       stopTaskPolling()
       selectedTaskDetail.value = null
       selectedTaskStep.value = null
@@ -975,6 +1052,7 @@ createApp({
     }
     async function closeTaskDetail() {
       if (taskDetailStack.value.length) {
+        detailRequest++
         const parent = taskDetailStack.value.pop()
         taskReturnContext.value = parent.context
         selectedTaskDetail.value = parent.detail
@@ -990,10 +1068,10 @@ createApp({
       if (context.instanceView) data.value.instanceView = context.instanceView
       if (context.mysqlView) mysqlView.value = context.mysqlView
       active.value = context.active || 'tasks'
-      await loadTaskPage()
     }
 
     async function refresh() {
+      const version = taskRequest
       loading.value = true; error.value = ''
       try {
         const [manager, machines, credentials, clusters, agents, agentCandidates, mysqlInstances, mysqlPackages, accountPresets, tasks, taskStats, recentTaskResponse, recovery, packages, overviewMachines, overviewAgentResponse] = await Promise.all([
@@ -1010,15 +1088,18 @@ createApp({
           const total = Number(overviewAgentResponse?.total || overviewAgentItems.length)
           overviewAgentSummary.value = { total, online, abnormal, pending: Math.max(0, total - online - abnormal) }
         }
-        taskTotal.value = Number(tasks?.total || asList(tasks, 'tasks').length)
+        if (version === taskRequest) updateTaskList(tasks, taskStats)
         recentTaskItems.value = asList(recentTaskResponse, 'tasks')
-        data.value = { ...data.value, manager: manager || { running: false, config: {} }, machines: asList(machines), credentials: asList(credentials), clusters: asList(clusters, 'clusters'), agents: agentItems, agentTotal: agents?.total || agentItems.length, agentCandidates: asList(agentCandidates, 'agents'), mysqlInstances: asList(mysqlInstances, 'instances'), mysqlPackages: asList(mysqlPackages, 'packages'), accountPresets: asList(accountPresets, 'presets'), tasks: asList(tasks, 'tasks'), taskStats: taskStats || data.value.taskStats, recovery: asList(recovery, 'tasks'), packageItems: asList(packages), packageSettings: packages?.settings || {} }
+        data.value = { ...data.value, manager: manager || { running: false, config: {} }, machines: asList(machines), credentials: asList(credentials), clusters: asList(clusters, 'clusters'), agents: agentItems, agentTotal: agents?.total || agentItems.length, agentCandidates: asList(agentCandidates, 'agents'), mysqlInstances: asList(mysqlInstances, 'instances'), mysqlPackages: asList(mysqlPackages, 'packages'), accountPresets: asList(accountPresets, 'presets'), recovery: asList(recovery, 'tasks'), packageItems: asList(packages), packageSettings: packages?.settings || {} }
         packageItems.value = packages.items || []
         packageSettings.value = packages.settings || { categories: [], supported_architectures: [] }
         managerForm.value = { ...(manager?.config || {}) }
+        overviewReady.value = true
         if (hasPermission('clusters.manage')) await loadClusterPage()
-      } catch (err) { error.value = err.message }
-      finally { loading.value = false }
+      } catch (err) {
+        overviewReady.value = false
+        error.value = err.message
+      } finally { loading.value = false }
     }
     async function refreshManagerStatus() {
       try {
@@ -1026,6 +1107,20 @@ createApp({
         data.value.manager = { ...status, unreachable: false, last_error: '', last_checked_at: new Date().toISOString() }
       } catch (err) {
         data.value.manager = { ...data.value.manager, running: false, unreachable: true, last_error: err.message, last_checked_at: new Date().toISOString() }
+      }
+    }
+    async function requestRelease(payload) {
+      let item
+      try {
+        item = await api('/upgrades/release', { method: 'POST', body: JSON.stringify(payload) })
+      } finally { await loadUpgrades(true) }
+      if (payload.action !== 'download') return
+      if (item.category === 'gmha-manager') {
+        upgradeForm.value.manager_package = item.name
+        managerUpgradePackageChanged()
+      } else {
+        upgradeForm.value.agent_package = item.name
+        upgradeAgentPackageChanged()
       }
     }
     async function loadUpgrades(silent = false) {
@@ -1092,12 +1187,66 @@ createApp({
         await loadUpgrades()
       } catch (err) { error.value = err.message }
     }
-    async function startAgentUpgrade() {
-      if (!upgradeForm.value.agent_package || !upgradeForm.value.targets.length || upgradeSubmitting.value) return
+    const fleetMode = ref('版本管理')
+    const fleetTools = ref('')
+    const fleetDialog = ref(null)
+    const fleetReview = ref(null)
+    const fleetSelecting = computed(() => fleetMode.value === '版本管理' && hasPermission('platform.manage'))
+    const fleetOnline = computed(() => (upgradeOverview.value.release?.catalog?.items || [])
+      .filter(item => item.component === 'agent')
+      .reduce((v, item) => !v || compareUpgradeVersions(v, item.version) < 0 ? item.version : v, ''))
+    const fleetPartial = computed(() => !agentManagementUpgradePageSelected() &&
+      data.value.agents.some(a => upgradeAgentSelectable(a) && upgradeForm.value.targets.includes(a.IP || a.ip)))
+    function toggleFleetTools(key) { fleetTools.value = fleetTools.value === key ? '' : key }
+    function fleetHeartbeat(item) {
+      const value = item.LastHeartbeatAt || item.last_heartbeat_at
+      if (!value) return '暂无心跳'
+      const stamp = new Date(value)
+      return Number.isNaN(stamp.getTime()) ? value : date(value)
+    }
+    async function updateFleetPackages(name) {
+      await loadUpgrades()
+      if (name) { upgradeForm.value.agent_package=name; upgradeAgentPackageChanged() }
+    }
+    function fleetPackage(item) {
+      return compatibleAgentPackage(item,selectedAgentUpgradePackage(),upgradeOverview.value.agent_packages||[])
+    }
+    function fleetCompatibility(item) {
+      const pkg=fleetPackage(item)
+      if (!selectedAgentUpgradePackage()) return item.arch || '架构未知'
+      if (pkg === null) return '架构待预检'
+      if (!pkg) return item.arch+' · 缺少同版包'
+      return item.arch+' · 架构匹配'
+    }
+    function fleetRelation(item) {
+      const relation = upgradeAgentRelation(item)
+      if (relation === 'upgrade') return upgradeAgentSelectable(item) ? '可升级' : '暂不可升级'
+      return {incompatible:'架构不匹配',current:'与目标一致',downgrade:'目标更低',unknown:'版本未知',unselected:'未选目标'}[relation]
+    }
+    function reviewFleet(targets, downgradeItem = null) {
+      const pkg = selectedAgentUpgradePackage()
+      if (!pkg || !targets.length || upgradeSubmitting.value) return
+      const from = downgradeItem?.version || downgradeItem?.Version
+      fleetReview.value = { name: pkg.name, version: pkg.version, targets: [...targets], from:from?'V'+from.replace(/^v/i,''):'', confirmed:false, sha:pkg.sha256 }
+      fleetDialog.value.showModal()
+    }
+    function confirmFleet() {
+      const review = fleetReview.value
+      fleetDialog.value.close()
+      if (review.name !== selectedAgentUpgradePackage()?.name || review.sha!==selectedAgentUpgradePackage()?.sha256 || review.version!==selectedAgentUpgradePackage()?.version) {
+        error.value = '安装包已变化，请重新选择升级目标'
+        return
+      }
+      if (!review.from || review.confirmed) startAgentUpgrade(review.targets, review.from)
+    }
+    async function startAgentUpgrade(targets = upgradeForm.value.targets, from = '') {
+      if (!Array.isArray(targets)) targets = upgradeForm.value.targets
+      if (!upgradeForm.value.agent_package || !targets.length || upgradeSubmitting.value) return
       upgradeSubmitting.value = true
       try {
-        const job = await api('/upgrades/agent', { method: 'POST', body: JSON.stringify({ package_name: upgradeForm.value.agent_package, targets: upgradeForm.value.targets }) })
-        notice.value = `Agent 升级任务 ${job.id} 已启动`
+        const job = await api('/upgrades/agent', { method: 'POST', body: JSON.stringify({ package_name: upgradeForm.value.agent_package, targets, confirm_downgrade_from:from,confirm_downgrade_to:from?selectedAgentUpgradePackage().version:'' }) })
+        upgradeForm.value.targets = upgradeForm.value.targets.filter(ip => !targets.includes(ip))
+        notice.value = `Agent ${from?'降级':'升级'}任务 ${job.id} 已启动`
         await loadUpgrades()
       } catch (err) { error.value = err.message } finally { upgradeSubmitting.value = false }
     }
@@ -1122,6 +1271,7 @@ createApp({
       const target = selectedAgentUpgradePackage()?.version
       const comparison = compareUpgradeVersions(agent.version || agent.Version, target)
       if (!target) return 'unselected'
+      if (fleetPackage(agent)===false) return 'incompatible'
       if (comparison === null) return 'unknown'
       if (comparison < 0) return 'upgrade'
       if (comparison > 0) return 'downgrade'
@@ -1205,8 +1355,17 @@ createApp({
       if (agentResourceRefreshing.value) return
       agentResourceRefreshing.value = true
       try {
-        const response = await api(`/agents?page=${data.value.agentPage}&page_size=${data.value.agentPageSize}&keyword=${encodeURIComponent(data.value.agentKeyword)}&status=${encodeURIComponent(data.value.agentStatus)}&version=${encodeURIComponent(data.value.agentVersion)}`)
+        const response = active.value === 'clusters'
+          ? await api('/agents?page=1&page_size=100&status=all')
+          : await api(`/agents?page=${data.value.agentPage}&page_size=${data.value.agentPageSize}&keyword=${encodeURIComponent(data.value.agentKeyword)}&status=${encodeURIComponent(data.value.agentStatus)}&version=${encodeURIComponent(data.value.agentVersion)}`)
         const items = asList(response, 'agents')
+        if (active.value === 'clusters' && Number(response?.total) > items.length) {
+          for (let page = 2; items.length < Number(response.total); page++) {
+            const next = asList(await api(`/agents?page=${page}&page_size=100&status=all`), 'agents')
+            if (!next.length) break
+            items.push(...next)
+          }
+        }
         data.value.agents = items
         data.value.agentTotal = response?.total || items.length
         if (selectedAgent.value) {
@@ -1226,7 +1385,7 @@ createApp({
     }
     function startAgentResourceRefresh() {
       stopAgentResourceRefresh()
-      if (active.value !== 'agents') return
+      if (!['agents', 'clusters'].includes(active.value)) return
       const seconds = Math.max(15, Number(agentResourceRefreshSeconds.value) || 30)
       agentResourceRefreshTimer = setInterval(() => refreshAgentResources(true), seconds * 1000)
     }
@@ -1566,20 +1725,23 @@ createApp({
         const task = await api('/agents/recover', { method: 'POST', body: JSON.stringify({ ip }) })
         data.value.manualRecovery = { ...task, status: task.status || 'pending' }
         notice.value = `已创建 ${ip} 的恢复任务，正在执行。`
-        pollManualRecovery(task.id, ip)
+        pollManualRecovery(task.id, ip, Date.now())
       } catch (err) { error.value = err.message }
     }
-    async function pollManualRecovery(taskID, ip) {
+    async function pollManualRecovery(taskID, ip, started) {
+      if (Date.now() - started > 130000) { error.value = ip + ' 恢复等待超时，请在任务中心核对结果'; return }
       try {
         const [agent, recovery] = await Promise.all([api(`/agents?ip=${encodeURIComponent(ip)}`), api('/agents/recovery-tasks')])
-        const task = recovery.find(item => (item.id || item.ID) === taskID) || data.value.manualRecovery
+        const task = recovery.find(item => (item.id || item.ID) === taskID) || { id: taskID, machine_ip: ip, status: 'pending' }
+        if (selectedAgent.value && (selectedAgent.value.ip || selectedAgent.value.IP) === ip) selectedAgent.value = agent
         data.value = { ...data.value, agents: data.value.agents.map(item => (item.IP || item.ip) === ip ? agent : item), recovery, manualRecovery: { ...task, status: task.status || task.Status || 'pending' } }
         const status = String(task.status || task.Status || '').toLowerCase()
         if (['succeeded', 'failed', 'suppressed'].includes(status)) {
-          if (status === 'succeeded') notice.value = `${ip} 的 Agent 已恢复在线。`
+          if (status === 'succeeded' && agentStatus(agent).code === 'agent_online') notice.value = `${ip} 的 Agent 已恢复在线。`
+          else { notice.value = ''; error.value = ip + ' · ' + (task.last_error || task.LastError || '未检测到在线心跳，请核对回连地址和任务详情') }
           return
         }
-        setTimeout(() => pollManualRecovery(taskID, ip), 1000)
+        setTimeout(() => pollManualRecovery(taskID, ip, started), 1000)
       } catch (err) { error.value = err.message }
     }
     async function showAgent(ip) {
@@ -4120,7 +4282,10 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
     function agentStatus(agent) {
       const heartbeat = state(agent?.HeartbeatState || agent?.heartbeat_state)
       const install = state(agent?.InstallState || agent?.install_state)
-      if (heartbeat === 'online' || heartbeat === 'degraded') return { code: 'agent_online', label: '在线' }
+      if (heartbeat === 'online' || heartbeat === 'degraded') {
+        if (agent?.task_connected === false) return { code: 'agent_error', label: '任务通道断开' }
+        return { code: 'agent_online', label: '在线' }
+      }
       if (heartbeat === 'offline' || heartbeat === 'suspect') return { code: 'agent_error', label: heartbeat === 'suspect' ? '疑似离线' : '离线' }
       if (install === 'installing') return { code: 'agent_installing', label: '安装中' }
       if (agent?.LastError || agent?.last_error || install === 'error') return { code: 'agent_error', label: '异常' }
@@ -4324,16 +4489,35 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
     architectureBindings.selectedTaskFlowView = selectedTaskFlowView
     architectureBindings.taskFlowTabLabel = taskFlowTabLabel
     architectureBindings.selectTaskFlow = selectTaskFlow
-    Object.assign(architectureBindings, { taskTypeFilter, taskPage, taskPageSize, taskTotal, taskDetailStack, selectedTaskIDs, changeTaskPage, changeTaskPageSize, canDeleteTask, deleteTaskRecord, toggleTaskSelection, selectCurrentTaskPage, deleteTaskRecords, openTaskChild, packageBundleID, packageBundleFetching, selectedPackageBundle, packageMGRCatalogItems, packageBundleCatalogItems, packageBundleInstalledCount, packageBundleAllInstalled, fetchPackageBundle, credentialSubmitting, upgradeOverview, upgradeJobs, upgradeForm, upgradeSubmitting, upgradeComponent, upgradeAgents, upgradeAgentTotal, upgradeAgentPage, upgradeAgentPageSize, upgradeAgentKeyword, upgradeAgentStatus, upgradeAgentVersion, upgradeAgentLoading, agentVersionDetecting, agentVersionBatchDetecting, detectAgentVersion, detectUnknownAgentVersions, loadUpgrades, loadUpgradeAgents, searchUpgradeAgents, changeUpgradeAgentPage, startManagerUpgrade, startAgentUpgrade, buildAgentRelease, selectedManagerUpgradePackage, selectedAgentUpgradePackage, upgradeAgentRelation, upgradeAgentSelectable, upgradeCurrentPageSelected, toggleUpgradeCurrentPage, agentManagementUpgradePageSelected, toggleAgentManagementUpgradePage, upgradeAgentPackageChanged, managerUpgradePackageChanged, upgradeStatusLabel })
-    let taskFilterTimer = null
-    watch([taskFilter, taskTypeFilter, taskKeyword], () => {
-      taskPage.value = 1
+    Object.assign(architectureBindings, { fleetRequest:api,updateFleetPackages,fleetCompatibility,fleetPackage,fleetMode, fleetTools, fleetDialog, fleetReview, fleetSelecting, fleetOnline, fleetPartial, toggleFleetTools, fleetHeartbeat, fleetRelation, reviewFleet, confirmFleet, requestRelease, compareUpgradeVersions, taskDeleting, taskFailure, taskTabs, taskAuto, taskBusy, taskListError, taskUpdated, taskFiltered, resetTaskFilters, loadTaskPage, taskTypeFilter, taskPage, taskPageSize, taskTotal, taskDetailStack, selectedTaskIDs, changeTaskPage, changeTaskPageSize, canDeleteTask, deleteTaskRecord, toggleTaskSelection, selectCurrentTaskPage, deleteTaskRecords, openTaskChild, packageBundleID, packageBundleFetching, selectedPackageBundle, packageMGRCatalogItems, packageBundleCatalogItems, packageBundleInstalledCount, packageBundleAllInstalled, fetchPackageBundle, credentialSubmitting, upgradeOverview, upgradeJobs, upgradeForm, upgradeSubmitting, upgradeComponent, upgradeAgents, upgradeAgentTotal, upgradeAgentPage, upgradeAgentPageSize, upgradeAgentKeyword, upgradeAgentStatus, upgradeAgentVersion, upgradeAgentLoading, agentVersionDetecting, agentVersionBatchDetecting, detectAgentVersion, detectUnknownAgentVersions, loadUpgrades, loadUpgradeAgents, searchUpgradeAgents, changeUpgradeAgentPage, startManagerUpgrade, startAgentUpgrade, buildAgentRelease, selectedManagerUpgradePackage, selectedAgentUpgradePackage, upgradeAgentRelation, upgradeAgentSelectable, upgradeCurrentPageSelected, toggleUpgradeCurrentPage, agentManagementUpgradePageSelected, toggleAgentManagementUpgradePage, upgradeAgentPackageChanged, managerUpgradePackageChanged, upgradeStatusLabel })
+    let taskFilterTimer, taskListTimer
+    const inTaskList = computed(() => active.value === 'tasks' && !selectedTaskDetail.value && !!authUser.value)
+    watch(inTaskList, visible => {
+      clearInterval(taskListTimer)
       clearTimeout(taskFilterTimer)
-      taskFilterTimer = setTimeout(loadTaskPage, 250)
+      if (!visible) {
+        taskController?.abort()
+        taskBusy.value = false
+        selectedTaskIDs.value = []
+        return
+      }
+      loadTaskPage()
+      taskListTimer = setInterval(() => {
+        if (taskAuto.value && !document.hidden && !taskBusy.value && !taskDeleting.value && !selectedTaskIDs.value.length && !document.querySelector('.tc-center details[open]')) loadTaskPage()
+      }, 10000)
+    })
+    watch([taskFilter, taskTypeFilter, taskKeyword], (values, before) => {
+      taskPage.value = 1
+      selectedTaskIDs.value = []
+      taskRequest++
+      taskController?.abort()
+      clearTimeout(taskFilterTimer)
+      taskBusy.value = true
+      taskFilterTimer = setTimeout(loadTaskPage, values[2] !== before[2] ? 260 : 0)
     })
     watch([active, agentResourceRefreshSeconds], () => {
       startAgentResourceRefresh()
-      if (active.value === 'agents') refreshAgentResources(true)
+      if (active.value === 'agents' || active.value === 'clusters') refreshAgentResources(true)
       clearInterval(upgradeTimer)
       upgradeTimer = null
       if (active.value === 'manager' || active.value === 'agents') { loadUpgrades(); upgradeTimer = setInterval(() => loadUpgrades(true), 2000) }
@@ -4342,6 +4526,11 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
     async function startPlatform() {
       if (platformStarted) return
       platformStarted = true
+      if (!canNavigate(active.value)) {
+        const first = visibleNavGroups.value[0]?.items[0]
+        if (first) chooseNavigation(first.id)
+        else active.value = 'no-access'
+      }
       refresh()
       if (hasPermission('database.manage')) loadPackages()
       if (hasPermission('platform.manage')) { loadUpgrades(true); managerStatusTimer = setInterval(refreshManagerStatus, 3000) }
@@ -4353,50 +4542,99 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
       finally { authReady.value = true }
     }
     async function login() {
+      showPassword.value = false
       loginBusy.value = true; loginError.value = ''
-      try { const result = await api('/auth/login', { method: 'POST', body: JSON.stringify(loginForm.value) }); authUser.value = result.user; authReady.value = true; await startPlatform() }
+      try {
+        const result = await api('/auth/login', { method: 'POST', body: JSON.stringify(loginForm.value) })
+        loginForm.value.password = ''
+        // A new session may belong to a different operator. Discard cached views and timers.
+        if (platformStarted) return window.location.reload()
+        authUser.value = result.user
+        authReady.value = true
+        await startPlatform()
+      }
       catch (err) { const message = String(err?.message || '登录失败'); loginError.value = message.includes('(404)') || message.includes('404 page not found') ? 'Manager 服务版本过旧，请重启服务后重试。' : message }
       finally { loginBusy.value = false }
     }
     async function logout() { try { await api('/auth/logout', { method: 'POST', body: '{}' }) } finally { window.location.reload() } }
-    function handleUnauthorized() { authUser.value = null; loginError.value = '登录已失效，请重新登录'; authReady.value = true }
+    function handleUnauthorized() {
+      if (!authUser.value) return
+      overviewReady.value = false
+      menuOpen.value = false
+      menuQuery.value = ''
+      showPassword.value = false
+      loginForm.value.password = ''
+      authUser.value = null
+      loginError.value = '登录已失效，请重新登录'
+      authReady.value = true
+    }
     onMounted(() => { window.addEventListener('gmha:unauthorized', handleUnauthorized); window.addEventListener('online', reconcileArchitectureUI); document.addEventListener('visibilitychange', handleArchitectureVisibility); restoreSession() })
-    onUnmounted(() => { window.removeEventListener('gmha:unauthorized', handleUnauthorized); window.removeEventListener('online', reconcileArchitectureUI); document.removeEventListener('visibilitychange', handleArchitectureVisibility); stopTaskPolling(); stopAgentResourceRefresh(); clearTimeout(taskFilterTimer); clearTimeout(architecturePollTimer); clearInterval(managerStatusTimer); clearInterval(agentActionElapsedTimer); clearInterval(upgradeTimer); stopClusterTopologyAutoRefresh(); stopPerformanceAutoRefresh() })
-    return { authReady, authUser, loginForm, loginBusy, loginError, login, logout, hasPermission, active, current, navGroups, visibleNavGroups, expandedNav, toggleNavGroup, chooseNavigation, data, managerForm, metrics, overviewStats, overviewHealth, overviewComponents, recentTasks, filteredTasks, taskFilter, taskKeyword, selectedTaskDetail, selectedTaskStep, selectedTaskEvents, taskObject, taskSteps, taskEvents, taskTitle, taskTypeLabel, taskStatusLabel, stepStatusLabel, selectedTaskControls, rollbackClassLabel, controlSelectedTask, taskControlSubmitting, elapsed, safeLog, chooseTaskStep, selectCurrentTaskStep, openTaskDetail, refreshSelectedTaskDetail, closeTaskDetail, loading, error, notice, showOnboard, showOnboardFlow, showMachineDetail, showCredential, showAssign, showQuickClusterAssign, showAgentDetail, agentActionDialog, agentActionInput, agentActionSubmitting, agentActionError, agentActionElapsed, closeAgentAction, submitAgentAction, showMySQLInstall, showMySQLTask, mysqlView, packageItems, packageSettings, packageForm, packageKeyword, packageFetching, packageCatalogInstalled, fetchCatalogPackage, verifyPackage, packageChecksum, showClusterEditor, showClusterCleanup, showClusterMembers, clusterCandidatesLoading, clusterCandidatesError, mysqlTaskDetail, clusterCleanupResult, selectedClusterForMembers, clusterCandidates, clusterCandidatePage, clusterCandidateTotal, selectedClusterMachineIDs, clusterMemberAssignResult, clusterPage, clusterTotal, clusterKeyword, clusterPageItems, clusterListStats, selectedClusterDetail, clusterTopology, clusterTopologyError, clusterMachineItems, clusterMachinePage, clusterMachineTotal, selectedClusterOperationMachineIDs, clusterMySQLDialog, clusterMySQLForm, clusterMySQLConfirm, automationSelectedClusters, automationForm, automationRunning, automationResults, automationUpgradeVersions, automationParameterKeyword, automationParameterCategory, automationParameterCategories, automationFilteredParameters, automationSelectedParameter, automationParameterChanges, automationStagedDynamicCount, automationStagedRestartCount, automationParameterTargets, automationParameterVersions, automationParameterChanged, stageAutomationParameter, removeAutomationParameter, toggleAllAutomationClusters, submitAutomationTask, mysqlPrivilegeOptions, mysqlInstallPrivilegeOptions, mysqlInstallIs57, mysqlInstallXtraBackupSeries, mysqlInstallXtraBackupPreview, backupPolicies, backupRuns, showBackupPolicyEditor, backupPolicyForm, architectureForm, architectureCurrent, architectureHasChanges, architecturePlan, architectureRun, vipConfigs, vipStates, vipBusy, vipForm, vipTargetMachine, vipInterfaceOptions, vipStateFor, vipMachineName, vipStatusLabel, openVIPManagement, architectureSubmitting, applyArchitectureRoles, architectureNodeChanged, architectureNodeHasChanges, architectureNodeName, topologyEdgeForNode, openArchitectureAdjustment, previewArchitectureAdjustment, submitArchitectureAdjustment, confirmArchitectureForce, loadVIPConfigs, saveVIPConfig, deleteVIPConfig, openClusterBackup, loadClusterBackups, openBackupPolicyEditor, saveBackupPolicy, deleteBackupPolicy, runBackupPolicy, restoreBackup, backupScheduleLabel, backupMachines, backupInstancesForMachine, backupMachineChanged, backupMachineRole, weekdayName, toggleAllBackupWeekdays, backupTypeLabel, form, credentialForm, mysqlInstallForm, isCustomMySQLAccount, addCustomMySQLAccount, removeCustomMySQLAccount, clusterForm, selectedCredential, assignedMachineIDs, onboardingFlow, onboardingResult, onboardingDetected, canSkipPrecheck, machinePage, credentialPage, machineTotal, credentialTotal, pageSize, selectedMachine, selectedAgent, selectedMachineErrorExpanded, selectedMachineCluster, machineStaticInfo, machineDynamicInfo, machineInfoError, refresh, refreshAgentResources, agentResourceRefreshing, agentResourceUpdatedAt, agentResourceRefreshSeconds, onboard, cleanupTarget, recover, showAgent, retryAgent, upgradeAgent, uninstallAgent, repairMySQLAgentConfig, saveManagerConfig, managerAction, showMachine, showMySQLMachine, saveMachine, deleteMachine, assignMachineCluster, openQuickClusterAssign, quickAssignMachineCluster, collectMachineStaticInfo, loadMachineDynamicInfo, changePage, createCredential, createMySQLInstall, openMySQLInstall, saveMySQLAccountPresets, refreshMySQLTask, uninstallMySQL, forgetMySQL, openCreateCluster, openEditCluster, openClusterDetail, closeClusterDetail, refreshClusterTopology, installClusterMySQL, uninstallClusterMySQL, mysqlInstancesOnMachine, clusterMachineInterfaces, mysqlTopologyNode, mysqlRoleLabel, openClusterMySQLBatch, submitClusterMySQLBatch, removeMachineFromCluster, changeClusterMachinePage, showClusterCapability, saveCluster, deleteCluster, cleanupCluster, clusterMachines, clusterMachineCount, clusterAgentCount, clusterAgentHealth, loadClusterPage, searchClusterPage, changeClusterPage, openClusterMembers, changeClusterCandidatePage, assignClusterMembers, deleteCredential, assignCredential, chooseCredential, applyCredential, loadKeyFile, loadPackages, choosePackageFile, uploadPackage, deletePackage, savePackageStorage, packageDownloadURL, packageCategoryLabel, packageSize, flowReport, toggleFlowError, isFlowErrorExpanded, machineLastError, machineStatus, machineCluster, machineAgentInstallDir, agentStatus, recoveryStateLabel, agentResource, agentCPU, agentMemory, agentResourceAverage, agentResourceTotal, agentResourceCoverage, staticRows, dynamicMetrics, metricValue, errorSummary, ...architectureBindings, ...performanceBindings, state, label, date }
+    onUnmounted(() => { window.removeEventListener('gmha:unauthorized', handleUnauthorized); window.removeEventListener('online', reconcileArchitectureUI); document.removeEventListener('visibilitychange', handleArchitectureVisibility); stopTaskPolling(); stopAgentResourceRefresh(); clearTimeout(taskFilterTimer); clearInterval(taskListTimer); taskController?.abort(); clearTimeout(architecturePollTimer); clearInterval(managerStatusTimer); clearInterval(agentActionElapsedTimer); clearInterval(upgradeTimer); stopClusterTopologyAutoRefresh(); stopPerformanceAutoRefresh() })
+    return { overviewReady, menuOpen, menuQuery, menuTrigger, menuSearch, toggleMenu, openFirstMatch, showPassword, canNavigate, authReady, authUser, loginForm, loginBusy, loginError, login, logout, hasPermission, active, current, navGroups, visibleNavGroups, expandedNav, toggleNavGroup, chooseNavigation, data, managerForm, metrics, overviewStats, overviewHealth, overviewComponents, recentTasks, filteredTasks, taskFilter, taskKeyword, selectedTaskDetail, selectedTaskStep, selectedTaskEvents, taskObject, taskSteps, taskEvents, taskTitle, taskTypeLabel, taskStatusLabel, stepStatusLabel, selectedTaskControls, rollbackClassLabel, controlSelectedTask, taskControlSubmitting, elapsed, safeLog, chooseTaskStep, selectCurrentTaskStep, openTaskDetail, refreshSelectedTaskDetail, closeTaskDetail, loading, error, notice, showOnboard, showOnboardFlow, showMachineDetail, showCredential, showAssign, showQuickClusterAssign, showAgentDetail, agentActionDialog, agentActionInput, agentActionSubmitting, agentActionError, agentActionElapsed, closeAgentAction, submitAgentAction, showMySQLInstall, showMySQLTask, mysqlView, packageItems, packageSettings, packageForm, packageKeyword, packageFetching, packageCatalogInstalled, fetchCatalogPackage, verifyPackage, packageChecksum, showClusterEditor, showClusterCleanup, showClusterMembers, clusterCandidatesLoading, clusterCandidatesError, mysqlTaskDetail, clusterCleanupResult, selectedClusterForMembers, clusterCandidates, clusterCandidatePage, clusterCandidateTotal, selectedClusterMachineIDs, clusterMemberAssignResult, clusterPage, clusterTotal, clusterKeyword, clusterPageItems, clusterListStats, selectedClusterDetail, clusterTopology, clusterTopologyError, clusterMachineItems, clusterMachinePage, clusterMachineTotal, selectedClusterOperationMachineIDs, clusterMySQLDialog, clusterMySQLForm, clusterMySQLConfirm, automationSelectedClusters, automationForm, automationRunning, automationResults, automationUpgradeVersions, automationParameterKeyword, automationParameterCategory, automationParameterCategories, automationFilteredParameters, automationSelectedParameter, automationParameterChanges, automationStagedDynamicCount, automationStagedRestartCount, automationParameterTargets, automationParameterVersions, automationParameterChanged, stageAutomationParameter, removeAutomationParameter, toggleAllAutomationClusters, submitAutomationTask, mysqlPrivilegeOptions, mysqlInstallPrivilegeOptions, mysqlInstallIs57, mysqlInstallXtraBackupSeries, mysqlInstallXtraBackupPreview, backupPolicies, backupRuns, showBackupPolicyEditor, backupPolicyForm, architectureForm, architectureCurrent, architectureHasChanges, architecturePlan, architectureRun, vipConfigs, vipStates, vipBusy, vipForm, vipTargetMachine, vipInterfaceOptions, vipStateFor, vipMachineName, vipStatusLabel, openVIPManagement, architectureSubmitting, applyArchitectureRoles, architectureNodeChanged, architectureNodeHasChanges, architectureNodeName, topologyEdgeForNode, openArchitectureAdjustment, previewArchitectureAdjustment, submitArchitectureAdjustment, confirmArchitectureForce, loadVIPConfigs, saveVIPConfig, deleteVIPConfig, openClusterBackup, loadClusterBackups, openBackupPolicyEditor, saveBackupPolicy, deleteBackupPolicy, runBackupPolicy, restoreBackup, backupScheduleLabel, backupMachines, backupInstancesForMachine, backupMachineChanged, backupMachineRole, weekdayName, toggleAllBackupWeekdays, backupTypeLabel, form, credentialForm, mysqlInstallForm, isCustomMySQLAccount, addCustomMySQLAccount, removeCustomMySQLAccount, clusterForm, selectedCredential, assignedMachineIDs, onboardingFlow, onboardingResult, onboardingDetected, canSkipPrecheck, machinePage, credentialPage, machineTotal, credentialTotal, pageSize, selectedMachine, selectedAgent, selectedMachineErrorExpanded, selectedMachineCluster, machineStaticInfo, machineDynamicInfo, machineInfoError, refresh, refreshAgentResources, agentResourceRefreshing, agentResourceUpdatedAt, agentResourceRefreshSeconds, onboard, cleanupTarget, recover, showAgent, retryAgent, upgradeAgent, uninstallAgent, repairMySQLAgentConfig, saveManagerConfig, managerAction, showMachine, showMySQLMachine, saveMachine, deleteMachine, assignMachineCluster, openQuickClusterAssign, quickAssignMachineCluster, collectMachineStaticInfo, loadMachineDynamicInfo, changePage, createCredential, createMySQLInstall, openMySQLInstall, saveMySQLAccountPresets, refreshMySQLTask, uninstallMySQL, forgetMySQL, openCreateCluster, openEditCluster, openClusterDetail, closeClusterDetail, refreshClusterTopology, installClusterMySQL, uninstallClusterMySQL, mysqlInstancesOnMachine, clusterMachineInterfaces, mysqlTopologyNode, mysqlRoleLabel, openClusterMySQLBatch, submitClusterMySQLBatch, removeMachineFromCluster, changeClusterMachinePage, showClusterCapability, saveCluster, deleteCluster, cleanupCluster, clusterMachines, clusterMachineCount, clusterAgentCount, clusterAgentHealth, loadClusterPage, searchClusterPage, changeClusterPage, openClusterMembers, changeClusterCandidatePage, assignClusterMembers, deleteCredential, assignCredential, chooseCredential, applyCredential, loadKeyFile, loadPackages, choosePackageFile, uploadPackage, deletePackage, savePackageStorage, packageDownloadURL, packageCategoryLabel, packageSize, flowReport, toggleFlowError, isFlowErrorExpanded, machineLastError, machineStatus, machineCluster, machineAgentInstallDir, agentStatus, recoveryStateLabel, agentResource, agentCPU, agentMemory, agentResourceAverage, agentResourceTotal, agentResourceCoverage, staticRows, dynamicMetrics, metricValue, errorSummary, ...architectureBindings, ...performanceBindings, state, label, date }
   },
   template: `
     <div v-if="!authReady" class="auth-loading"><span></span><b>正在确认登录状态…</b></div>
-    <section v-else-if="!authUser" class="login-page"><div class="login-visual"><div class="login-brand"><img src="/gmha-mark.svg" alt="GMHA"><b>GMHA 管理平台</b></div></div><form class="login-card" @submit.prevent="login"><div class="login-card-head"><span class="login-mini-mark"><img src="/gmha-mark.svg" alt=""></span><h2>账号登录</h2></div><div v-if="loginError" class="login-error"><i>!</i><span>{{ loginError }}</span></div><label>登录账号<div><i>人</i><input v-model.trim="loginForm.username" autocomplete="username" required autofocus placeholder="请输入账号"></div></label><label>登录密码<div><i>钥</i><input v-model="loginForm.password" type="password" autocomplete="current-password" required placeholder="请输入密码"></div></label><button class="login-submit" :disabled="loginBusy">{{ loginBusy?'正在登录…':'登录' }}</button></form></section>
+    <section v-else-if="!authUser" class="login-page">
+      <div class="login-frame">
+        <div class="login-visual">
+          <div class="login-brand"><img src="/gmha-mark.svg" alt=""><b>GMHA 管理平台</b></div>
+          <h1>MySQL 高可用管理</h1>
+          <p>集中管理集群、实例与自动化运维任务</p>
+          <img class="cluster-art" src="/cluster-art.svg" alt="">
+        </div>
+        <form class="login-card" @submit.prevent="login">
+          <div class="login-card-head"><img class="login-mini-mark" src="/gmha-mark.svg" alt="GMHA"><h2>登录控制台</h2></div>
+          <div v-if="loginError" class="login-error" role="alert">{{ loginError }}</div>
+          <label for="login-user">登录账号</label>
+          <div class="login-input"><ConsoleIcon name="accounts"/><input id="login-user" v-model.trim="loginForm.username" autocomplete="username" required autofocus placeholder="请输入账号"></div>
+          <label for="login-password">登录密码</label>
+          <div class="login-input">
+            <ConsoleIcon name="lock"/>
+            <input id="login-password" v-model="loginForm.password" :type="showPassword ? 'text' : 'password'" autocomplete="current-password" required placeholder="请输入密码">
+            <button type="button" :aria-label="showPassword ? '隐藏密码' : '显示密码'" @click="showPassword = !showPassword"><ConsoleIcon :name="showPassword ? 'hidden' : 'eye'"/></button>
+          </div>
+          <button class="login-submit" :disabled="loginBusy">{{ loginBusy?'正在登录…':'登录' }}</button>
+        </form>
+      </div>
+    </section>
     <template v-else>
-    <main :class="['shell', { 'cluster-focus-mode': !!selectedClusterDetail }]">
+    <main @keydown.esc="menuOpen && toggleMenu()" :class="['shell', { 'menu-open': menuOpen }, { 'cluster-focus-mode': !!selectedClusterDetail }]">
       <header class="global-header">
+        <button ref="menuTrigger" class="menu-trigger" aria-controls="console-menu" :aria-expanded="menuOpen" :aria-label="menuOpen ? '收起导航' : '打开导航'" @click="toggleMenu"><ConsoleIcon :name="menuOpen ? 'close' : 'menu'"/></button>
         <div class="global-brand"><div class="brand-mark"><img src="/gmha-mark.svg" alt="GMHA" /></div><div><strong>GMHA 管理平台</strong><span>MySQL 高可用管理工具</span></div></div>
-        <div class="global-actions">
-          <button v-if="hasPermission('tasks.manage')" type="button" @click="chooseNavigation('tasks')"><span>☷</span>任务中心</button>
+        <div class="global-actions" :inert="menuOpen">
+          <button v-if="hasPermission('tasks.manage')" type="button" @click="chooseNavigation('tasks')"><ConsoleIcon name="tasks"/>任务中心</button>
           <div class="header-account"><span class="header-avatar">{{ (authUser.name||authUser.username).slice(0,1).toUpperCase() }}</span><span><b>{{ authUser.name }}</b><small>@{{ authUser.username }} · {{ authUser.role==='admin'?'管理员':'平台用户' }}</small></span><button type="button" @click="logout">退出</button></div>
         </div>
       </header>
       <button v-if="selectedClusterDetail" type="button" class="cluster-sidebar-edge-trigger" aria-label="展开一级菜单"></button>
-      <aside class="sidebar">
-        <nav v-for="group in visibleNavGroups" :key="group.title" class="nav-group" :class="{ open: expandedNav[group.title], 'cluster-nav-group': group.title === '集群运维' }">
-          <button type="button" class="nav-parent" :aria-label="group.title" :class="{ active: group.items.some(item => item.id === active) }" @click="toggleNavGroup(group.title)">
-            <i>{{ group.icon }}</i><span>{{ group.title }}</span><b>⌄</b>
+      <div v-if="menuOpen" class="menu-backdrop" @click="toggleMenu"></div>
+      <aside class="sidebar" id="console-menu" aria-label="主导航">
+        <label class="menu-search"><ConsoleIcon name="search"/><input ref="menuSearch" v-model="menuQuery" type="search" aria-label="搜索菜单" placeholder="搜索菜单" @keydown.enter="openFirstMatch" @keydown.esc.stop="menuQuery ? menuQuery = '' : menuOpen && toggleMenu()"></label>
+        <p v-if="!visibleNavGroups.length" class="menu-empty">没有匹配的菜单</p>
+        <nav v-for="group in visibleNavGroups" :key="group.title" class="nav-group" :class="{ open: expandedNav[group.title] }">
+          <button type="button" class="nav-parent" :aria-expanded="!!menuQuery || expandedNav[group.title]" :disabled="!!menuQuery" :aria-label="group.title" :class="{ active: group.items.some(item => item.id === active) }" @click="toggleNavGroup(group.title)">
+            <span>{{ group.title }}</span><b>⌄</b>
           </button>
-          <div v-show="expandedNav[group.title]" class="nav-children">
-            <button v-for="item in group.items" :key="item.id" class="nav-item" :aria-label="item.label" :class="{ active: active === item.id }" @click="chooseNavigation(item.id)">
-              <i>{{ item.icon }}</i><span>{{ item.label }}</span><em v-if="item.soon">规划中</em>
+          <div v-show="menuQuery || expandedNav[group.title]" class="nav-children">
+            <button v-for="item in group.items" :key="item.id" class="nav-item" :aria-current="active === item.id ? 'page' : undefined" :aria-label="item.label" :class="{ active: active === item.id }" @click="chooseNavigation(item.id)">
+              <ConsoleIcon :name="item.id"/><span>{{ item.label }}</span><em v-if="item.soon">规划中</em>
             </button>
           </div>
         </nav>
-        <div class="sidebar-footer"><span class="pulse"></span> Manager 服务已连接</div>
+        <div v-if="overviewReady && canNavigate('manager')" class="sidebar-footer"><span :class="{ pulse: data.manager.running }"></span>Manager {{ data.manager.running ? '运行中' : '状态待确认' }}</div>
       </aside>
-      <section class="content">
-        <header class="topbar"><div><h1>{{ current.label }}</h1><span class="title-refresh" :class="{ spinning: loading }" @click="refresh" title="刷新当前数据">↻</span></div>
-          <div class="top-actions"><span class="updated" v-if="loading">正在刷新…</span><button v-if="active === 'machines'" class="secondary top-secondary" @click="showCredential = true">＋ 添加凭证</button><button v-if="active === 'machines'" class="primary" @click="showOnboard = true">＋ 纳管机器</button></div>
+      <section class="content" :inert="menuOpen">
+        <header class="topbar"><div><h1>{{ current.label }}</h1><button type="button" aria-label="刷新当前数据" :disabled="loading" class="title-refresh" :class="{ spinning: loading || (active==='tasks' && taskBusy) }" @click="active==='tasks' ? (selectedTaskDetail ? refreshSelectedTaskDetail(false) : loadTaskPage()) : refresh()" title="刷新当前数据"><ConsoleIcon name="automation"/></button></div>
+          <div class="top-actions"><template v-if="active==='tasks' && !selectedTaskDetail">
+          <span class="tc-updated" aria-live="polite">{{ taskBusy ? '更新中…' : selectedTaskIDs.length ? '选择时暂停刷新' : taskUpdated ? '更新于 '+new Date(taskUpdated).toLocaleTimeString('zh-CN',{hour12:false}) : '' }}</span>
+          <label class="tc-auto"><input type="checkbox" v-model="taskAuto">自动刷新 · 10 秒</label>
+          </template><span class="updated" v-if="loading">正在刷新…</span><button v-if="active === 'machines'" class="secondary top-secondary" @click="showCredential = true">＋ 添加凭证</button><button v-if="active === 'machines'" class="primary" @click="showOnboard = true">＋ 纳管机器</button></div>
         </header>
-        <div v-if="error" class="alert error"><b>操作未完成</b><span>{{ errorSummary(error) }}</span><small>完整执行日志请在任务中心对应任务详情中查看。</small><button @click="error = ''">×</button></div>
-        <div v-if="notice" class="alert success"><b>操作已提交</b><span>{{ errorSummary(notice, 240) }}</span><button @click="notice = ''">×</button></div>
-        <template v-if="active === 'manual'"><UserManual @navigate="chooseNavigation" /></template>
+        <div v-if="error" class="alert error" role="alert"><b>操作未完成</b><span>{{ errorSummary(error) }}</span><small>完整执行日志请在任务中心对应任务详情中查看。</small><button @click="error = ''">×</button></div>
+        <div v-if="notice" class="alert success" role="status"><b>操作已提交</b><span>{{ errorSummary(notice, 240) }}</span><button @click="notice = ''">×</button></div>
+        <p v-if="active === 'no-access'" role="status">当前账号没有可访问的菜单，请联系平台管理员分配权限。</p>
+        <template v-if="active === 'manual'"><UserManual :can-navigate="canNavigate" @navigate="chooseNavigation" /></template>
         <template v-else-if="active === 'api-docs'"><APIDocumentation /></template>
         <template v-else-if="active === 'alerts'"><AlertManagement :clusters="data.clusters" /></template>
         <template v-else-if="active === 'accounts'"><AccountManagement :current-user="authUser" /></template>
@@ -4440,15 +4678,18 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
         <template v-else-if="active === 'manager'"><section class="manager-hero"><div><p>MANAGER RUNTIME</p><h2>管理端运行控制</h2><span>配置服务监听、数据库和 Agent 二进制，并在此管理后台进程。</span></div><div class="manager-state"><span :class="['status', data.manager.running ? 'online' : 'offline']">{{ data.manager.unreachable ? '连接中断' : data.manager.running ? '运行中' : '未运行' }}</span><strong class="manager-runtime-version">{{ data.manager.version || upgradeOverview.manager_version || '版本未上报' }}</strong><b>{{ data.manager.unreachable ? '等待状态接口恢复' : data.manager.running ? 'PID ' + data.manager.pid : '等待启动' }}</b><small v-if="data.manager.started_at && !data.manager.unreachable">{{ date(data.manager.started_at) }} 启动</small><small v-if="data.manager.last_checked_at">{{ date(data.manager.last_checked_at) }} 检测</small></div></section><section class="manager-grid"><article class="panel manager-card"><div class="panel-head"><div><h3>服务控制</h3><p>操作由当前 Manager Runtime 执行</p></div></div><div class="control-body"><div><span>HTTP 监听</span><b>{{ managerForm.listen_http || '—' }}</b></div><div><span>gRPC 监听</span><b>{{ managerForm.listen_grpc || '—' }}</b></div><div><span>日志文件</span><small>{{ data.manager.log_path || '尚未生成' }}</small></div><div v-if="data.manager.unreachable" class="manager-offline-help"><b>Manager HTTP 服务不可达</b><small>Web 页面无法启动承载自身的后端，请在 Manager 主机执行：</small><code>./gmha serve --listen :8080 --grpc-listen :9100</code><small v-if="data.manager.last_error">{{ data.manager.last_error }}</small></div><div class="control-actions"><button v-if="data.manager.unreachable" class="secondary" type="button" @click="refreshManagerStatus">重新检测</button><button v-else class="secondary" @click="managerAction('restart')">重启 Manager</button></div></div></article><form class="panel manager-card" @submit.prevent="saveManagerConfig"><div class="panel-head"><div><h3>启动参数</h3><p>保存后，重启 Manager 生效</p></div><div class="manager-form-actions"><button type="button" class="secondary" @click="testManagerDatabase">测试连接</button><button class="text-button">保存配置</button></div></div><div class="config-form"><label>HTTP 监听<input v-model="managerForm.listen_http" placeholder=":8080"></label><label>gRPC 监听<input v-model="managerForm.listen_grpc" placeholder=":9100"></label><label>Manager HTTP 地址<input v-model="managerForm.manager_http_addr" placeholder="http://192.168.1.10:8080"></label><label>Manager gRPC 地址<input v-model="managerForm.manager_grpc_addr" placeholder="192.168.1.10:9100"></label><label>数据库驱动<select v-model="managerForm.database_driver" @change="managerForm.database_dsn = String()"><option value="sqlite">SQLite</option><option value="mysql">MySQL</option><option value="postgres">PostgreSQL</option></select></label><label v-if="managerForm.database_driver !== 'sqlite'" class="wide">数据库 DSN<input v-model="managerForm.database_dsn" :placeholder="managerForm.database_driver === 'mysql' ? 'gmha:password@tcp(127.0.0.1:3306)/gmha?parseTime=true' : 'postgres://gmha:password@127.0.0.1:5432/gmha?sslmode=disable'"></label><label v-else class="wide">SQLite 数据库路径<input v-model="managerForm.db_path" placeholder="./data/manager.db"></label><label class="wide">Agent 二进制路径<input v-model="managerForm.agent_binary_path" placeholder="./bin/agentd"></label><label class="wide">Manager SSH 公钥路径<input v-model="managerForm.manager_public_key" placeholder="/home/gmha/.ssh/id_ed25519.pub"><small>对应私钥用于验证已有 SSH 互信；保存后重启 Manager 生效。</small></label></div></form></section></template>
         <template v-else-if="active === 'overview'">
           <section :class="['overview-runtime-hero', overviewHealth.tone]">
-            <div class="overview-runtime-copy"><p>GMHA RUNTIME</p><div class="overview-runtime-title"><span></span><h2>{{ overviewHealth.label }}</h2></div><strong>{{ overviewHealth.detail }}</strong><div class="overview-runtime-actions"><button class="primary" :disabled="loading" @click="refresh">{{ loading ? '正在刷新…' : '刷新运行状态' }}</button><button class="secondary" @click="chooseNavigation('tasks')">查看任务中心</button></div></div>
-            <dl class="overview-runtime-meta"><div><dt>Manager HTTP</dt><dd>{{ managerForm.manager_http_addr || managerForm.listen_http || '—' }}</dd></div><div><dt>Manager gRPC</dt><dd>{{ managerForm.manager_grpc_addr || managerForm.listen_grpc || '—' }}</dd></div><div><dt>元数据库</dt><dd>{{ managerForm.database_driver || 'SQLite' }}</dd></div><div><dt>集群</dt><dd>{{ data.clusters.length }} 个</dd></div></dl>
+            <div class="overview-runtime-copy"><div class="overview-runtime-title"><span></span><h2>{{ overviewHealth.label }}</h2></div><strong>{{ overviewHealth.detail }}</strong><div class="overview-runtime-actions"><button class="primary" :disabled="loading" @click="refresh">{{ loading ? '正在刷新…' : '刷新运行状态' }}</button><button v-if="canNavigate('tasks')" class="secondary" @click="chooseNavigation('tasks')">查看任务中心</button></div></div>
+            <img class="runtime-art" src="/cluster-art.svg" alt="">
+            <dl v-if="overviewReady && canNavigate('manager')" class="overview-runtime-meta"><div><dt>Manager HTTP</dt><dd>{{ managerForm.manager_http_addr || managerForm.listen_http || '—' }}</dd></div><div><dt>Manager gRPC</dt><dd>{{ managerForm.manager_grpc_addr || managerForm.listen_grpc || '—' }}</dd></div><div><dt>元数据库</dt><dd>{{ managerForm.database_driver || 'SQLite' }}</dd></div><div><dt>集群</dt><dd>{{ canNavigate('clusters') ? data.clusters.length + ' 个' : '—' }}</dd></div></dl>
           </section>
-          <section class="metric-grid"><article v-for="item in metrics" :key="item.label" class="metric-card"><span :class="['metric-dot', item.tone]"></span><p>{{ item.label }}</p><strong>{{ item.value }}</strong><small>{{ item.hint }}</small></article></section>
-          <section class="overview-runtime-grid">
-            <section class="panel overview-component-panel"><div class="panel-head"><div><h3>核心组件</h3><p>按依赖顺序检查控制面、Agent、实例和任务</p></div><span>实时状态</span></div><div class="overview-component-list"><button v-for="item in overviewComponents" :key="item.label" @click="chooseNavigation(item.target)"><i :class="item.tone"></i><span><b>{{ item.label }}</b><small>{{ item.detail }}</small></span><strong>{{ item.value }}</strong><em>→</em></button></div></section>
-            <section class="panel overview-attention-panel"><div class="panel-head"><div><h3>待关注</h3><p>优先展示影响可用性的运行信号</p></div></div><div v-if="overviewStats.onlineAgents < overviewStats.agents || overviewStats.abnormalInstances || overviewStats.failedTasks" class="overview-attention-list"><button v-if="overviewStats.abnormalAgents" @click="chooseNavigation('agents')"><i>!</i><span><b>{{ overviewStats.abnormalAgents }} 个 Agent 异常</b><small>机器关机、心跳超时或 Agent 运行失败</small></span></button><button v-else-if="overviewStats.pendingAgents" @click="chooseNavigation('agents')"><i>!</i><span><b>{{ overviewStats.pendingAgents }} 个 Agent 等待心跳</b><small>关联实例状态在有效心跳恢复前不能视为实时状态</small></span></button><button v-if="overviewStats.abnormalInstances" @click="chooseNavigation('clusters')"><i>!</i><span><b>{{ overviewStats.abnormalInstances }} 个实例异常</b><small>实例健康度已结合 Agent 当前连通性判定</small></span></button><button v-if="overviewStats.failedTasks" @click="chooseNavigation('tasks')"><i>!</i><span><b>{{ overviewStats.failedTasks }} 个失败任务</b><small>进入任务中心查看失败步骤与执行日志</small></span></button></div><div v-else class="overview-all-clear"><i>✓</i><b>暂无需要立即处理的异常</b><span>系统会持续根据 Agent 心跳更新运行状态。</span></div></section>
+          <section v-if="overviewReady && metrics.length" class="metric-grid"><article v-for="item in metrics" :key="item.label" class="metric-card"><span :class="['resource-icon', item.icon, item.tone]"><ConsoleIcon :name="item.icon"/></span><p>{{ item.label }}</p><strong>{{ item.value }}</strong><small>{{ item.hint }}</small></article></section>
+          <section v-if="overviewReady && overviewComponents.length" class="overview-runtime-grid">
+            <section class="panel overview-component-panel"><div class="panel-head"><div><h3>核心组件</h3><p>按依赖顺序检查控制面、Agent、实例和任务</p></div><span>实时状态</span></div><div class="overview-component-list"><button v-for="item in overviewComponents" :key="item.label" :disabled="!canNavigate(item.target)" @click="chooseNavigation(item.target)"><i :class="item.tone"></i><span><b>{{ item.label }}</b><small>{{ item.detail }}</small></span><strong>{{ item.value }}</strong><em>→</em></button></div></section>
+            <section class="panel overview-attention-panel"><div class="panel-head"><div><h3>待关注</h3><p>优先展示影响可用性的运行信号</p></div></div><div v-if="overviewHealth.tone === 'critical' || overviewStats.onlineAgents < overviewStats.agents || overviewStats.abnormalInstances || overviewStats.failedTasks" class="overview-attention-list">
+                <button v-if="overviewHealth.tone === 'critical'" @click="chooseNavigation('manager')"><i>!</i><span><b>Manager 不可用</b><small>查看管理服务状态和执行日志</small></span></button>
+                <button v-if="overviewStats.abnormalAgents" @click="chooseNavigation('agents')"><i>!</i><span><b>{{ overviewStats.abnormalAgents }} 个 Agent 异常</b><small>机器关机、心跳超时或 Agent 运行失败</small></span></button><button v-if="overviewStats.pendingAgents" @click="chooseNavigation('agents')"><i>!</i><span><b>{{ overviewStats.pendingAgents }} 个 Agent 等待心跳</b><small>关联实例状态在有效心跳恢复前不能视为实时状态</small></span></button><button v-if="overviewStats.abnormalInstances" :disabled="!canNavigate('clusters')" @click="chooseNavigation('clusters')"><i>!</i><span><b>{{ overviewStats.abnormalInstances }} 个实例异常</b><small>实例健康度已结合 Agent 当前连通性判定</small></span></button><button v-if="overviewStats.failedTasks" @click="chooseNavigation('tasks')"><i>!</i><span><b>{{ overviewStats.failedTasks }} 个失败任务</b><small>进入任务中心查看失败步骤与执行日志</small></span></button></div><div v-else class="overview-all-clear"><i><ConsoleIcon name="shield"/></i><b>暂无需要立即处理的异常</b><span>当前可见组件未报告异常。</span></div></section>
           </section>
-          <section class="panel overview-recent-tasks"><div class="panel-head"><div><h3>最近任务</h3><p>最近提交的自动化运维任务与执行结果</p></div><button class="text-button" @click="chooseNavigation('tasks')">查看全部 →</button></div><TaskTable :items="recentTasks" :machines="data.machines" :state="state" :date="date" @select="openTaskDetail" /></section>
+          <section v-if="overviewReady && canNavigate('tasks')" class="panel overview-recent-tasks"><div class="panel-head"><div><h3>最近任务</h3><p>最近提交的自动化运维任务与执行结果</p></div><button class="text-button" @click="chooseNavigation('tasks')">查看全部 →</button></div><TaskTable :items="recentTasks" :machines="data.machines" :state="state" :date="date" @select="openTaskDetail" /></section>
         </template>
 
 
@@ -4527,28 +4768,100 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
         </template>
 
         <template v-else-if="active === 'agents'">
-          <section class="agent-resource-intro">
-            <div><span>低开销自监控</span><b>资源数据随 Agent 心跳上报</b><small>Agent 每 15 秒在本机读取一次 /proc；页面默认每 30 秒读取 Manager 快照，不会额外发起 SSH 或远程采集。</small></div>
-            <div class="agent-resource-refresh"><label>页面刷新<select v-model.number="agentResourceRefreshSeconds"><option :value="15">15 秒</option><option :value="30">30 秒（推荐）</option><option :value="60">60 秒</option><option :value="120">2 分钟</option></select></label><button type="button" class="secondary" :disabled="agentResourceRefreshing" @click="refreshAgentResources(false)">{{ agentResourceRefreshing ? '刷新中…' : '立即刷新' }}</button><small>最近刷新：{{ agentResourceUpdatedAt ? date(agentResourceUpdatedAt) : '等待首次刷新' }}</small></div>
-          </section>
-          <section class="panel agent-release-publish">
+          <section class="panel agent-resource-panel fleet">
+            <header class="fleet-line fleet-head">
+              <h3>Agent 管理</h3>
+              <div class="fleet-switch">
+                <button v-for="mode in ['版本管理','资源监控']" :key="mode" :aria-pressed="fleetMode===mode" @click="fleetMode=mode">{{ mode }}</button>
+              </div>
+              <div class="fleet-line fleet-right">
+                <span class="fleet-time">{{ agentResourceUpdatedAt ? date(agentResourceUpdatedAt) : '等待刷新' }}</span>
+                <select aria-label="刷新间隔" v-model.number="agentResourceRefreshSeconds"><option v-for="n in [15,30,60,120]" :key="n" :value="n">{{ n }} 秒刷新</option></select>
+                <button class="secondary" :disabled="agentResourceRefreshing" @click="refreshAgentResources(false)">{{ agentResourceRefreshing ? '刷新中…' : '刷新' }}</button>
+              </div>
+            </header>
+            <div v-show="fleetMode==='版本管理'">
+              <AgentPackages :overview="upgradeOverview" :manage="hasPermission('platform.manage')" :online="fleetOnline" :target="selectedAgentUpgradePackage()" :compare="compareUpgradeVersions" :request="fleetRequest" @updated="updateFleetPackages" @build="toggleFleetTools('build')" @online="toggleFleetTools('online')" @library="active='packages';packageForm.category='gmha-agent'"/>
+              <div v-show="fleetTools==='online'" v-if="hasPermission('platform.manage')"><ReleasePanel component="agent" :overview="upgradeOverview" :request="requestRelease" :compare="compareUpgradeVersions" /></div>
+              <div class="fleet-build" v-show="fleetTools==='build'" v-if="hasPermission('platform.manage')"><section class="panel agent-release-publish">
             <div class="agent-release-copy"><i>↻</i><div><span>AGENT RELEASE</span><b>构建与发布 Agent</b><p>代码修改后自动递增版本号，同时生成 AMD64 和 ARM64 制品；发布后可直接选择目标机器升级。</p></div></div>
             <div class="agent-release-actions"><button v-if="upgradeOverview.agent_build_available" type="button" class="primary" :disabled="upgradeJobs.some(item => item.component === \'agent-build\' && [\'pending\',\'running\'].includes(item.status))" @click="buildAgentRelease">{{ upgradeJobs.some(item => item.component === \'agent-build\' && [\'pending\',\'running\'].includes(item.status)) ? \'正在构建…\' : \'构建并发布新版本\' }}</button><button v-else type="button" class="secondary" @click="active=\'packages\';packageForm.category=\'gmha-agent\'">上传预构建制品</button><small>{{ upgradeOverview.agent_build_available ? \'构建结果会自动进入平台制品库\' : \'当前 Manager 未检测到源码与 Go 工具链\' }}</small></div>
             <div v-for="job in upgradeJobs.filter(item => item.component === \'agent-build\').slice(0,1)" :key="job.id" :class="[\'agent-release-latest\',job.status]"><span>最近构建</span><b>{{ job.target_version || \'新版本\' }}</b><em>{{ taskStatusLabel(job.status) }}</em><small v-if="job.error">{{ errorSummary(job.error, 160) }}</small></div>
-          </section><section class="panel agent-upgrade-center"><div class="agent-upgrade-head"><div><span>AGENT VERSION CONTROL</span><h3>Agent 批量版本升级</h3><p>升级制品、版本判断和目标选择归属于 Agent 管理；列表继续使用当前搜索条件和 50 台分页。</p></div><div class="agent-version-head-actions"><div class="upgrade-version-summaries"><div class="upgrade-latest-summary secondary"><small>已部署最高版本</small><b>{{ upgradeOverview.agent_running_latest_version || '尚未上报' }}</b></div><div class="upgrade-latest-summary"><small>平台最高版本</small><b>{{ upgradeOverview.agent_latest_version || '尚未识别' }}</b></div></div><button type="button" class="secondary" :disabled="agentVersionBatchDetecting" @click="detectUnknownAgentVersions">{{ agentVersionBatchDetecting ? '正在检测版本…' : '检测当前页未知版本' }}</button><button type="button" class="secondary" @click="active='packages';packageForm.category='gmha-agent'">管理 Agent 制品</button></div></div><div v-if="upgradeOverview.agent_packages.length" class="agent-upgrade-controls"><label>目标升级版本<select v-model="upgradeForm.agent_package" @change="upgradeAgentPackageChanged"><option value="">请选择 gmha-agent 制品</option><option v-for="pkg in upgradeOverview.agent_packages" :key="pkg.name" :value="pkg.name">{{ pkg.version }}{{ pkg.latest ? '（平台最高）' : '' }} · {{ pkg.arch }} · {{ pkg.name }}</option></select></label><div v-if="selectedAgentUpgradePackage()" class="agent-version-stats"><span><b>{{ selectedAgentUpgradePackage().upgradeable_count }}</b><small>可升级</small></span><span><b>{{ selectedAgentUpgradePackage().current_count }}</b><small>同版本</small></span><span class="danger"><b>{{ selectedAgentUpgradePackage().downgrade_count }}</b><small>禁止降级</small></span><span><b>{{ selectedAgentUpgradePackage().unknown_count }}</b><small>版本未知</small></span></div><div class="agent-upgrade-actions"><span>已跨页选择 <b>{{ upgradeForm.targets.length }}</b> 台</span><button type="button" class="secondary" :disabled="!upgradeForm.agent_package" @click="toggleAgentManagementUpgradePage">{{ agentManagementUpgradePageSelected() ? '取消当前页选择' : '选择当前页可升级项' }}</button><button type="button" class="primary" :disabled="upgradeSubmitting || !upgradeForm.agent_package || !upgradeForm.targets.length" @click="startAgentUpgrade">{{ upgradeSubmitting ? '正在提交…' : '升级选中的 '+upgradeForm.targets.length+' 台' }}</button></div></div><div v-else class="agent-upgrade-empty"><span>▣</span><div><b>尚未上传 Agent 升级制品</b><small>先上传带版本号的 Linux ELF 文件，系统才能比较当前版本并启用批量选择。</small><code>{{ upgradeOverview.storage?.agent_package_dir || 'software/gmha-agent' }}</code></div><button type="button" class="primary" @click="active='packages';packageForm.category='gmha-agent'">上传 Agent 制品</button></div></section>
-          <section class="metric-grid agent-metrics">
-            <article class="metric-card"><span class="metric-dot green"></span><p>在线 Agent</p><strong>{{ data.agents.filter(item => agentStatus(item).code === 'agent_online').length }}</strong><small>当前页心跳正常</small></article>
+          </section></div>
+              <div class="fleet-line fleet-target" v-if="hasPermission('platform.manage')">
+                <label>目标安装包
+                  <select v-model="upgradeForm.agent_package" :title="upgradeForm.agent_package" @change="upgradeAgentPackageChanged">
+                    <option value="">{{ upgradeOverview.agent_packages.length ? '选择本地安装包' : '暂无本地安装包' }}</option>
+                    <option v-for="pkg in upgradeOverview.agent_packages" :key="pkg.name" :value="pkg.name">{{ pkg.version }} · {{ pkg.arch }}{{ pkg.latest ? '（本地最高）' : '' }} · {{ pkg.name }}</option>
+                  </select>
+                </label>
+                <span v-if="selectedAgentUpgradePackage()">按版本统计 · 低于目标 {{ selectedAgentUpgradePackage().upgradeable_count }} 台 · 一致 {{ selectedAgentUpgradePackage().current_count }} 台 · 高于目标 {{ selectedAgentUpgradePackage().downgrade_count }} 台</span>
+                <button v-if="!selectedAgentUpgradePackage() || compareUpgradeVersions(selectedAgentUpgradePackage()?.version,fleetOnline)===-1" class="text-button" @click="fleetTools='online'">获取在线版本</button>
+                <button v-if="data.agents.some(a=>upgradeAgentRelation(a)==='unknown'||!(a.Version||a.version))" class="text-button" :disabled="agentVersionBatchDetecting" @click="detectUnknownAgentVersions">{{ agentVersionBatchDetecting ? '检测中…' : '检测未知版本' }}</button>
+              </div>
+            </div>
+            <div v-if="fleetMode==='资源监控'" class="fleet-metrics"><section class="metric-grid agent-metrics">
+            <article class="metric-card"><span class="metric-dot green"></span><p>在线 Agent</p><strong>{{ data.agents.filter(item => agentStatus(item).code === 'agent_online').length }}</strong><small>心跳与任务通道正常</small></article>
             <article class="metric-card"><span class="metric-dot blue"></span><p>Agent 平均 CPU</p><strong>{{ agentResourceAverage('cpu') === null ? '—' : agentResourceAverage('cpu').toFixed(2) + '%' }}</strong><small>进程占目标机器总 CPU</small></article>
             <article class="metric-card"><span class="metric-dot amber"></span><p>Agent 内存合计</p><strong>{{ agentResourceTotal('memory') === null ? '—' : agentResourceTotal('memory').toFixed(1) + ' MB' }}</strong><small>当前页进程 RSS 合计</small></article>
             <article class="metric-card"><span class="metric-dot red"></span><p>资源数据覆盖</p><strong>{{ agentResourceCoverage() }}/{{ data.agents.length }}</strong><small>旧版本 Agent 可通过升级启用</small></article>
           </section>
-          <section class="panel agent-resource-panel"><div class="panel-head"><div><h3>Agent 管理</h3><p>查看版本、进程资源与心跳状态；选择升级制品后可跨页勾选兼容目标</p></div><span class="count">{{ data.agentTotal }} 个</span></div><form class="agent-management-filter" @submit.prevent="data.agentPage=1;refresh()"><input v-model.trim="data.agentKeyword" placeholder="搜索机器名、IP 或集群"><select v-model="data.agentStatus"><option value="all">全部状态</option><option value="online">在线</option><option value="error">异常 / 离线</option><option value="pending">待安装</option></select><select v-model="data.agentVersion"><option value="all">全部版本</option><option v-for="item in (upgradeOverview.agent_versions || [])" :key="item.version" :value="item.version">{{ item.version }}（{{ item.count }} 台）</option></select><button class="secondary">查询</button></form><div class="agent-table-wrap"><table><thead><tr><th class="agent-upgrade-check"><input type="checkbox" :checked="agentManagementUpgradePageSelected()" :disabled="!upgradeForm.agent_package" aria-label="选择当前页可升级 Agent" @change="toggleAgentManagementUpgradePage"></th><th>机器</th><th>所属集群</th><th>Agent 状态</th><th>当前版本</th><th>CPU 占用</th><th>RSS 内存</th><th>心跳 / 健康</th><th>操作</th></tr></thead><tbody><tr v-for="item in data.agents" :key="item.IP || item.ip" :class="{selected:upgradeForm.targets.includes(item.IP || item.ip)}"><td class="agent-upgrade-check"><input v-model="upgradeForm.targets" type="checkbox" :value="item.IP || item.ip" :disabled="!upgradeAgentSelectable(item)" :aria-label="'选择 '+(item.Name || item.name || item.IP || item.ip)"></td><td><b>{{ item.Name || item.name || item.IP || item.ip }}</b><small>{{ item.IP || item.ip }}</small><small class="install-dir">{{ item.InstallDir || item.install_dir || '—' }}</small></td><td><span :class="['cluster-label', { unassigned: machineCluster(item) === '未分配集群' }]">{{ machineCluster(item) }}</span></td><td><span :class="['status', agentStatus(item).code]">{{ agentStatus(item).label }}</span><small>{{ item.RecoveryState || item.recovery_state || '未执行恢复' }}</small></td><td><b>{{ item.Version || item.version || '未知' }}</b><small :class="['upgrade-relation',upgradeAgentRelation(item)]">{{ upgradeAgentRelation(item)==='upgrade' ? '可升级到 '+selectedAgentUpgradePackage()?.version : upgradeAgentRelation(item)==='current' ? '已是目标版本' : upgradeAgentRelation(item)==='downgrade' ? '目标版本较低' : upgradeAgentRelation(item)==='unknown' ? '版本无法比较' : '请选择制品' }}</small></td><td><div :class="['agent-resource-value', { unavailable: agentResource(item).cpu === null }]"><b>{{ agentCPU(item) }}</b><i><span :style="{width: Math.min(100, Math.max(0, agentResource(item).cpu || 0)) + '%'}"></span></i></div></td><td><div :class="['agent-resource-value memory', { unavailable: agentResource(item).memory === null }]"><b>{{ agentMemory(item) }}</b><i><span :style="{width: Math.min(100, Math.max(0, (agentResource(item).memory || 0) / 2.56)) + '%'}"></span></i><small v-if="agentResource(item).needsUpgrade">升级 Agent 后可采集</small><small v-else-if="agentResource(item).error">指标暂不可用</small><small v-else>{{ agentResource(item).collectedAt ? date(agentResource(item).collectedAt) : '等待采集' }}</small></div></td><td><b>{{ item.HeartbeatState || item.heartbeat_state || 'INIT' }}</b><small>{{ item.OverallHealth || item.overall_health || '—' }} · {{ item.LastHeartbeatAt || item.last_heartbeat_at || '暂无心跳' }}</small></td><td class="agent-actions"><button class="text-button" @click="showAgent(item.IP || item.ip)">详情</button><button v-if="(item.Version || item.version) && state(item.InstallState || item.install_state) !== 'installing'" class="text-button" @click="upgradeAgent(item)">单机升级</button><button v-if="agentStatus(item).code !== 'agent_online'" class="text-button" @click="retryAgent(item)">重试安装</button><button v-if="agentStatus(item).code === 'agent_error'" class="danger-link" @click="recover(item.IP || item.ip)">手动拉起</button></td></tr><tr v-if="!data.agents.length"><td colspan="9" class="empty">暂无 Agent 信息。</td></tr></tbody></table></div><div class="upgrade-agent-list-pager"><span>第 {{ data.agentPage }} 页 · 共 {{ data.agentTotal }} 台 · 每页 {{ data.agentPageSize }} 台</span><div><button type="button" class="secondary" :disabled="data.agentPage===1" @click="data.agentPage--;refresh()">上一页</button><button type="button" class="secondary" :disabled="data.agentPage*data.agentPageSize>=data.agentTotal" @click="data.agentPage++;refresh()">下一页</button></div></div></section>
+          </div>
+            <form class="agent-management-filter" @submit.prevent="data.agentPage=1;refreshAgentResources()"><input aria-label="搜索机器名、IP 或集群" v-model.trim="data.agentKeyword" placeholder="搜索机器名、IP 或集群"><select aria-label="按状态筛选" v-model="data.agentStatus"><option value="all">全部状态</option><option value="online">在线</option><option value="error">异常 / 离线</option><option value="pending">待安装</option></select><select aria-label="按当前版本筛选" v-model="data.agentVersion"><option value="all">全部版本</option><option v-for="item in (upgradeOverview.agent_versions || [])" :key="item.version" :value="item.version">{{ item.version }}（{{ item.count }} 台）</option></select><button class="secondary">查询</button><button type="button" class="text-button" @click="data.agentKeyword='';data.agentStatus='all';data.agentVersion='all';data.agentPage=1;refreshAgentResources()">重置</button></form>
+            <div class="agent-table-wrap">
+              <table :class="{'fleet-monitor':fleetMode==='资源监控'}">
+                <thead><tr>
+                  <th v-if="fleetSelecting" class="agent-upgrade-check"><input type="checkbox" :checked="agentManagementUpgradePageSelected()" :indeterminate="fleetPartial" :disabled="!data.agents.some(upgradeAgentSelectable)" aria-label="选择当前页可升级 Agent" @change="toggleAgentManagementUpgradePage"></th>
+                  <th>机器 / IP</th><th>所属集群</th><th>状态</th><th>当前版本</th>
+                  <template v-if="fleetMode==='资源监控'"><th>CPU 占用</th><th>RSS 内存</th></template>
+                  <th v-else>与目标比较 / 兼容性</th><th>最近心跳</th><th>操作</th>
+                </tr></thead>
+                <tbody><tr v-for="item in data.agents" :key="item.IP || item.ip" :class="{selected:fleetSelecting && upgradeForm.targets.includes(item.IP || item.ip)}">
+                  <td v-if="fleetSelecting" class="agent-upgrade-check"><input v-model="upgradeForm.targets" type="checkbox" :value="item.IP || item.ip" :disabled="!upgradeAgentSelectable(item)" :aria-label="'选择 '+(item.Name || item.name || item.IP || item.ip)"></td>
+                  <td :title="item.InstallDir || item.install_dir"><b>{{ item.Name || item.name || '未命名' }}</b><small>{{ item.IP || item.ip }}</small></td>
+                  <td><span :class="['cluster-label',{unassigned:machineCluster(item)==='未分配集群'}]">{{ machineCluster(item) }}</span></td>
+                  <td :title="item.RecoveryState || item.recovery_state"><span :class="['status',agentStatus(item).code]">{{ agentStatus(item).label }}</span><small v-if="item.task_connected !== undefined">心跳 {{ item.heartbeat_state || '未知' }} · 任务 {{ item.task_connected ? '已连接' : '断开' }}</small></td>
+                  <td><b>{{ item.Version || item.version || '未知' }}</b></td>
+                  <template v-if="fleetMode==='资源监控'"><td><div :class="['agent-resource-value', { unavailable: agentResource(item).cpu === null }]"><b>{{ agentCPU(item) }}</b><i><span :style="{width: Math.min(100, Math.max(0, agentResource(item).cpu || 0)) + '%'}"></span></i></div></td><td><div :class="['agent-resource-value memory', { unavailable: agentResource(item).memory === null }]"><b>{{ agentMemory(item) }}</b><i><span :style="{width: Math.min(100, Math.max(0, (agentResource(item).memory || 0) / 2.56)) + '%'}"></span></i><small v-if="agentResource(item).needsUpgrade">升级 Agent 后可采集</small><small v-else-if="agentResource(item).error">指标暂不可用</small><small v-else>{{ agentResource(item).collectedAt ? date(agentResource(item).collectedAt) : '等待采集' }}</small></div></td></template>
+                  <td v-else><span :class="['fleet-tag',upgradeAgentRelation(item)]">{{ fleetRelation(item) }}</span><small :title="fleetPackage(item)?.name">{{ fleetCompatibility(item) }}</small></td>
+                  <td :title="[item.HeartbeatState||item.heartbeat_state,item.OverallHealth||item.overall_health].join(' · ')">{{ fleetHeartbeat(item) }}</td>
+                  <td class="agent-actions">
+                    <button class="text-button" @click="showAgent(item.IP || item.ip)">详情</button>
+                    <button v-if="fleetSelecting && upgradeAgentSelectable(item)" class="text-button" @click="reviewFleet([item.IP || item.ip])">单机升级</button>
+                    <button v-if="fleetSelecting && upgradeAgentRelation(item)==='downgrade' && item.install_state!=='installing'" class="danger-link" @click="reviewFleet([item.ip||item.IP],item)">单机降级</button>
+                    <button v-if="agentStatus(item).code !== 'agent_online' && !['ONLINE','DEGRADED'].includes(item.heartbeat_state)" class="text-button" @click="retryAgent(item)">重试安装</button><button v-if="agentStatus(item).code === 'agent_error'" class="danger-link" @click="recover(item.IP || item.ip)">手动拉起</button>
+                  </td>
+                </tr><tr v-if="!data.agents.length"><td colspan="8" class="empty">没有匹配的 Agent，请调整筛选条件。</td></tr></tbody>
+              </table>
+            </div>
+            <div v-if="fleetSelecting" class="fleet-line fleet-batch">
+              <button class="text-button" :disabled="!data.agents.some(upgradeAgentSelectable)" @click="toggleAgentManagementUpgradePage">{{ agentManagementUpgradePageSelected() ? '取消本页选择' : '选择本页可升级项' }}</button>
+              <span aria-live="polite">已选 <b>{{ upgradeForm.targets.length }}</b> 台</span>
+              <button v-if="upgradeForm.targets.length" class="text-button" @click="upgradeForm.targets=[]">清空</button>
+              <span class="fleet-right" v-if="selectedAgentUpgradePackage()">目标 {{ selectedAgentUpgradePackage().version }}</span>
+              <button class="primary" :disabled="upgradeSubmitting || !upgradeForm.targets.length || !selectedAgentUpgradePackage()" @click="reviewFleet(upgradeForm.targets)">批量升级</button>
+            </div>
+            <div class="upgrade-agent-list-pager"><span>第 {{ data.agentPage }} 页 · 共 {{ data.agentTotal }} 台 · 每页 {{ data.agentPageSize }} 台</span><div><button type="button" class="secondary" :disabled="data.agentPage===1" @click="data.agentPage--;refreshAgentResources()">上一页</button><button type="button" class="secondary" :disabled="data.agentPage*data.agentPageSize>=data.agentTotal" @click="data.agentPage++;refreshAgentResources()">下一页</button></div></div>
+            <dialog ref="fleetDialog" class="fleet-dialog" @cancel="fleetReview=null">
+              <template v-if="fleetReview">
+                <h3>确认{{ fleetReview.from?'降级':'升级' }} {{ fleetReview.targets.length }} 台 Agent</h3>
+                <p><span v-if="fleetReview.from">{{ fleetReview.from }} → </span>目标版本 <b>{{ fleetReview.version }}</b></p>
+                <small>{{ fleetReview.name }}</small>
+                <ul><li v-for="ip in fleetReview.targets" :key="ip">{{ ip }}</li></ul>
+                <p>将逐台校验安装包、备份并重启 Agent。架构匹配后仍需核验二进制实际版本及回连状态。</p>
+                <label v-if="fleetReview.from" class="fleet-risk"><input type="checkbox" v-model="fleetReview.confirmed">我已确认目标机器和版本。旧版本可能缺少 SQL 诊断、任务探测或自动回连能力。</label>
+                <div class="fleet-line"><button class="secondary fleet-right" @click="fleetDialog.close()">取消</button><button class="primary" :disabled="!!fleetReview.from&&!fleetReview.confirmed" @click="confirmFleet">{{fleetReview.from?'确认降级':'确认升级'}}</button></div>
+              </template>
+            </dialog>
+          </section>
           <details class="panel component-upgrade-history agent-upgrade-history"><summary>最近 Agent 批量升级记录 <span>{{ upgradeJobs.filter(item=>item.component==='agent').length }} 条</span></summary><div><p v-for="job in upgradeJobs.filter(item=>item.component==='agent').slice(0,5)" :key="job.id"><b>{{ job.current_version }} → {{ job.target_version }}</b><small>{{ date(job.created_at) }} · {{ (job.targets || []).length }} 台 · {{ job.package_name }}</small><span :class="['status',job.status]">{{ upgradeStatusLabel(job.status) }}</span></p><p v-if="!upgradeJobs.some(item=>item.component==='agent')" class="empty">暂无 Agent 批量升级记录。</p></div></details>
           <section class="panel recovery-panel"><div class="panel-head"><div><h3>最近恢复任务</h3><p>展示 CLI“查看恢复任务”相同的真实恢复记录</p></div><span class="count">最近 {{ data.recovery.length }} 条</span></div><table><thead><tr><th>机器</th><th>状态</th><th>触发方式</th><th>动作</th><th>次数</th><th>时间</th><th>错误</th></tr></thead><tbody><tr v-for="item in data.recovery" :key="item.ID || item.id"><td>{{ item.MachineIP || item.machine_ip }}</td><td><span :class="['status', state(item.Status || item.status)]">{{ label(item.Status || item.status) }}</span></td><td>{{ item.Trigger || item.trigger || '—' }}</td><td>{{ item.Action || item.action || '—' }}</td><td>{{ item.Attempt || item.attempt || 0 }}</td><td>{{ item.CreatedAt || item.created_at || '—' }}</td><td><small class="error-cell">{{ errorSummary(item.LastError || item.last_error || '') || '—' }}</small></td></tr><tr v-if="!data.recovery.length"><td colspan="7" class="empty">暂无恢复任务。</td></tr></tbody></table></section>
         </template>
 
         <template v-else-if="active === 'tasks'"><section v-if="selectedTaskDetail" class="task-detail-page"><div class="task-detail-titlebar"><div><button class="task-back" @click="closeTaskDetail">{{ taskDetailStack.length ? '← 返回父任务' : '← 返回任务列表' }}</button><h2>{{ taskTitle(taskObject()) }}</h2></div><div><button class="secondary" @click="selectCurrentTaskStep">定位当前进度</button><button class="primary" @click="refreshSelectedTaskDetail(false)">刷新进度</button></div></div><section class="task-meta-panel"><div><small>任务 ID</small><b>{{ taskObject()?.ID || taskObject()?.id }}</b></div><div><small>任务状态</small><span :class="['status', state(taskObject()?.Status || taskObject()?.status)]">{{ taskStatusLabel(taskObject()?.Status || taskObject()?.status) }}</span></div><div><small>操作对象</small><b>{{ selectedTaskDetail.machine_name || selectedTaskDetail.MachineName || taskObject()?.MachineID || taskObject()?.machine_id || '—' }}</b><em>{{ selectedTaskDetail.machine_ip || selectedTaskDetail.MachineIP || '' }}</em></div><div><small>开始时间</small><b>{{ date(taskObject()?.StartedAt || taskObject()?.started_at || taskObject()?.CreatedAt || taskObject()?.created_at) }}</b></div><div><small>任务耗时</small><b>{{ elapsed(taskObject()?.StartedAt || taskObject()?.started_at, taskObject()?.FinishedAt || taskObject()?.finished_at) }}</b></div><div><small>当前进度</small><b>{{ taskObject()?.ProgressPercent ?? taskObject()?.progress_percent ?? 0 }}% · {{ taskFlowSuccessCount() }}/{{ taskFlowStepCount() }}</b></div></section>
 <div class="task-detail-progress"><i :style="{width:(taskObject()?.ProgressPercent ?? taskObject()?.progress_percent ?? 0)+'%'}"></i></div>
+<div v-if="taskFailure" class="tc-failure"><b>失败原因</b><span>{{ taskFailure }}</span></div>
+<details class="tc-controls" :open="!!taskFailure"><summary>任务操作与恢复 <small>{{ rollbackClassLabel(selectedTaskControls().rollback_class || selectedTaskControls().RollbackClass) }}</small></summary>
 <section :class="['task-control-panel', selectedTaskControls().rollback_class || selectedTaskControls().RollbackClass]">
   <div class="task-control-summary">
     <small>恢复能力</small>
@@ -4569,11 +4882,25 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
       <small>{{ selectedTaskControls().rollback?.reason }}</small>
     </div>
   </div>
-</section>
-<div class="task-detail-workspace"><aside class="task-step-panel task-flow-panel"><header><div><b>执行流程</b><small>{{ taskFlowStepCount() }} 个执行步骤 · {{ taskFlowDetails().length }} 个执行节点，统一归属于当前业务任务</small></div><span>{{ taskFlowSuccessCount() }}/{{ taskFlowStepCount() }}</span></header><nav v-if="taskFlowDetails().length>1" class="task-flow-switcher" aria-label="执行节点切换"><button v-for="(detail,index) in taskFlowDetails()" :key="taskObject(detail)?.ID || taskObject(detail)?.id" :class="{active:(taskObject(selectedTaskFlowView())?.ID || taskObject(selectedTaskFlowView())?.id)===(taskObject(detail)?.ID || taskObject(detail)?.id)}" @click="selectTaskFlow(detail)"><i :class="state(taskObject(detail)?.Status || taskObject(detail)?.status)"></i><span><b>{{ taskFlowTabLabel(detail,index) }}</b><small>{{ index ? taskTitle(taskObject(detail)) : '业务编排总流程' }}</small></span><em>{{ taskStatusLabel(taskObject(detail)?.Status || taskObject(detail)?.status) }} · {{ taskObject(detail)?.ProgressPercent ?? taskObject(detail)?.progress_percent ?? 0 }}%</em></button></nav><div class="task-flow-tree"><section class="task-flow-node"><div :class="['task-flow-task',state(taskObject(selectedTaskFlowView())?.Status || taskObject(selectedTaskFlowView())?.status)]"><i></i><span><b>{{ taskTitle(taskObject(selectedTaskFlowView())) }}</b><small>{{ taskObject(selectedTaskFlowView())?.MachineID || taskObject(selectedTaskFlowView())?.machine_id || '业务任务' }} · #{{ taskObject(selectedTaskFlowView())?.ID || taskObject(selectedTaskFlowView())?.id }}</small></span><em>{{ taskStatusLabel(taskObject(selectedTaskFlowView())?.Status || taskObject(selectedTaskFlowView())?.status) }} · {{ taskObject(selectedTaskFlowView())?.ProgressPercent ?? taskObject(selectedTaskFlowView())?.progress_percent ?? 0 }}%</em></div><div class="task-flow-steps"><button v-for="step in taskSteps(selectedTaskFlowView())" :key="step.ID || step.id" :class="['task-step-item',state(step.Status || step.status),{active:(selectedTaskStep?.ID || selectedTaskStep?.id)===(step.ID || step.id)}]" @click="chooseTaskStep(step,selectedTaskFlowView())"><i>{{ ['success','completed'].includes(state(step.Status || step.status)) ? '✓' : ['failed','error'].includes(state(step.Status || step.status)) ? '!' : state(step.Status || step.status)==='running' ? '…' : '' }}</i><span><b>{{ errorSummary(step.Message || step.message || step.StepName || step.step_name,120) }}</b><small>{{ step.StepName || step.step_name }}</small></span><em>{{ stepStatusLabel(step.Status || step.status) }}</em><time>{{ elapsed(step.StartedAt || step.started_at,step.FinishedAt || step.finished_at) }}</time></button><div v-if="!taskSteps(selectedTaskFlowView()).length" class="task-flow-empty">该任务暂无独立执行步骤</div></div></section></div></aside><section class="task-log-panel"><header><div><b>{{ errorSummary(selectedTaskStep?.Message || selectedTaskStep?.message || selectedTaskStep?.StepName || selectedTaskStep?.step_name || '任务日志', 140) }}</b><small v-if="selectedTaskStep">{{ taskTitle(taskObject(selectedTaskFlowDetail)) }} · #{{ taskObject(selectedTaskFlowDetail)?.ID || taskObject(selectedTaskFlowDetail)?.id }} · {{ selectedTaskStep.StepName || selectedTaskStep.step_name }} · {{ stepStatusLabel(selectedTaskStep.Status || selectedTaskStep.status) }}</small></div><span>{{ selectedTaskEvents.length }} 条事件</span></header><div class="task-log-content"><div v-if="['failed','error'].includes(state(selectedTaskStep?.Status || selectedTaskStep?.status))" class="task-log-error-summary"><b>失败原因</b><pre>{{ safeLog(selectedTaskStep?.Message || selectedTaskStep?.message || 'Agent 未返回具体错误，请检查下方 ERROR 事件和 Agent 日志。') }}</pre><small>所属任务：{{ taskTitle(taskObject(selectedTaskFlowDetail)) }} · #{{ taskObject(selectedTaskFlowDetail)?.ID || taskObject(selectedTaskFlowDetail)?.id }}</small></div><article v-for="(event,index) in selectedTaskEvents" :key="event.ID || event.id || index" :class="['task-log-line', state(event.EventType || event.event_type)]"><i>{{ index + 1 }}</i><time>{{ date(event.CreatedAt || event.created_at) }}</time><b>{{ String(event.EventType || event.event_type || 'log').toUpperCase() }}</b><pre>{{ safeLog(event.Content || event.content) }}</pre></article><div v-if="!selectedTaskEvents.length" class="task-log-empty"><b>当前步骤暂无独立日志</b><p>{{ safeLog(selectedTaskStep?.Message || selectedTaskStep?.message || '步骤尚未开始，或 Agent 未上报日志事件。') }}</p></div></div></section></div></section><section v-else class="panel task-center-panel"><div class="panel-head"><div><h3>任务列表</h3><p>只展示用户发起的业务任务；平台采集与内部执行节点收纳在任务详情中</p></div><div class="task-toolbar"><select v-model="taskTypeFilter"><option value="all">全部类型</option><option value="mysql_install">MySQL 安装</option><option value="mysql_uninstall">MySQL 卸载</option><option value="mysql_upgrade">MySQL 升级</option><option value="mysql_topology">MySQL 拓扑</option><option value="mysql_cluster_upgrade">集群滚动升级</option><option value="mysql_cluster_bootstrap">集群初始化</option><option value="batch_operation">批量业务操作</option><option value="architecture_adjustment">架构调整</option><option value="ai_workflow">AI 运维工作流</option><option value="flamegraph">Linux 火焰图</option><option value="exec">自动化命令</option><option value="platform_operation">平台操作</option></select><div class="task-status-filter"><button :class="{active:taskFilter==='all'}" @click="taskFilter='all'">全部</button><button :class="{active:taskFilter==='running'}" @click="taskFilter='running'">运行中</button><button :class="{active:taskFilter==='success'}" @click="taskFilter='success'">成功</button>
-<button :class="{active:taskFilter==='failed'}" @click="taskFilter='failed'">失败</button>
-<button :class="{active:taskFilter==='skipped'}" @click="taskFilter='skipped'">已跳过</button>
-</div><input v-model.trim="taskKeyword" placeholder="搜索任务 ID、类型或机器"></div></div><section class="task-bulk-toolbar"><div :class="['task-bulk-summary',{active:selectedTaskIDs.length}]"><i aria-hidden="true">✓</i><span><b>{{ selectedTaskIDs.length ? '已选择 '+selectedTaskIDs.length+' 条任务' : '批量清理' }}</b><small>{{ selectedTaskIDs.length ? '将同时清理任务步骤与执行日志' : '勾选列表中的已结束任务后进行清理' }}</small></span></div><div class="task-bulk-actions"><button type="button" class="secondary task-page-select" @click="selectCurrentTaskPage">{{ selectedTaskIDs.length ? '取消本页选择' : '选择本页可清理任务' }}</button><button type="button" class="danger-button task-delete-selected" :disabled="!selectedTaskIDs.length" @click="deleteTaskRecords('selected')">清理选中<span v-if="selectedTaskIDs.length"> {{ selectedTaskIDs.length }}</span></button><details class="task-cleanup-more"><summary>更多清理<i aria-hidden="true">⌄</i></summary><div class="task-cleanup-menu"><button type="button" :disabled="!taskTotal" @click="deleteTaskRecords('filtered')"><b>清理当前筛选结果</b><small>仅处理当前类型、状态和搜索结果</small></button><button type="button" class="danger" :disabled="!Number(data.taskStats?.all || taskTotal)" @click="deleteTaskRecords('all')"><b>清理全部任务记录</b><small>运行中和等待中的任务会安全保留</small></button></div></details></div></section><TaskTable :items="filteredTasks" :machines="data.machines" :state="state" :date="date" :page="taskPage" :total="taskTotal" :page-size="taskPageSize" @select="openTaskDetail" @page="changeTaskPage" /></section></template>
+</section></details>
+<div class="task-detail-workspace"><aside class="task-step-panel task-flow-panel"><header><div><b>执行流程</b><small>{{ taskFlowStepCount() }} 个执行步骤 · {{ taskFlowDetails().length }} 个执行节点，统一归属于当前业务任务</small></div><span>{{ taskFlowSuccessCount() }}/{{ taskFlowStepCount() }}</span></header><nav v-if="taskFlowDetails().length>1" class="task-flow-switcher" aria-label="执行节点切换"><button v-for="(detail,index) in taskFlowDetails()" :key="taskObject(detail)?.ID || taskObject(detail)?.id" :class="{active:(taskObject(selectedTaskFlowView())?.ID || taskObject(selectedTaskFlowView())?.id)===(taskObject(detail)?.ID || taskObject(detail)?.id)}" @click="selectTaskFlow(detail)"><i :class="state(taskObject(detail)?.Status || taskObject(detail)?.status)"></i><span><b>{{ taskFlowTabLabel(detail,index) }}</b><small>{{ index ? taskTitle(taskObject(detail)) : '业务编排总流程' }}</small></span><em>{{ taskStatusLabel(taskObject(detail)?.Status || taskObject(detail)?.status) }} · {{ taskObject(detail)?.ProgressPercent ?? taskObject(detail)?.progress_percent ?? 0 }}%</em></button></nav><div class="task-flow-tree"><section class="task-flow-node"><div :class="['task-flow-task',state(taskObject(selectedTaskFlowView())?.Status || taskObject(selectedTaskFlowView())?.status)]"><i></i><span><b>{{ taskTitle(taskObject(selectedTaskFlowView())) }}</b><small>{{ taskObject(selectedTaskFlowView())?.MachineID || taskObject(selectedTaskFlowView())?.machine_id || '业务任务' }} · #{{ taskObject(selectedTaskFlowView())?.ID || taskObject(selectedTaskFlowView())?.id }}</small></span><em>{{ taskStatusLabel(taskObject(selectedTaskFlowView())?.Status || taskObject(selectedTaskFlowView())?.status) }} · {{ taskObject(selectedTaskFlowView())?.ProgressPercent ?? taskObject(selectedTaskFlowView())?.progress_percent ?? 0 }}%</em></div><div class="task-flow-steps"><button v-for="step in taskSteps(selectedTaskFlowView())" :key="step.ID || step.id" :class="['task-step-item',state(step.Status || step.status),{active:(selectedTaskStep?.ID || selectedTaskStep?.id)===(step.ID || step.id)}]" @click="chooseTaskStep(step,selectedTaskFlowView())"><i>{{ ['success','completed'].includes(state(step.Status || step.status)) ? '✓' : ['failed','error'].includes(state(step.Status || step.status)) ? '!' : state(step.Status || step.status)==='running' ? '…' : '' }}</i><span><b>{{ errorSummary(step.Message || step.message || step.StepName || step.step_name,120) }}</b><small>{{ step.StepName || step.step_name }}</small></span><em>{{ stepStatusLabel(step.Status || step.status) }}</em><time>{{ elapsed(step.StartedAt || step.started_at,step.FinishedAt || step.finished_at) }}</time></button><div v-if="!taskSteps(selectedTaskFlowView()).length" class="task-flow-empty">该任务暂无独立执行步骤</div></div></section></div></aside><section class="task-log-panel"><header><div><b>{{ errorSummary(selectedTaskStep?.Message || selectedTaskStep?.message || selectedTaskStep?.StepName || selectedTaskStep?.step_name || '任务日志', 140) }}</b><small v-if="selectedTaskStep">{{ taskTitle(taskObject(selectedTaskFlowDetail)) }} · #{{ taskObject(selectedTaskFlowDetail)?.ID || taskObject(selectedTaskFlowDetail)?.id }} · {{ selectedTaskStep.StepName || selectedTaskStep.step_name }} · {{ stepStatusLabel(selectedTaskStep.Status || selectedTaskStep.status) }}</small></div><span>{{ selectedTaskEvents.length }} 条事件</span></header><div class="task-log-content"><div v-if="['failed','error'].includes(state(selectedTaskStep?.Status || selectedTaskStep?.status))" class="task-log-error-summary"><b>失败原因</b><pre>{{ safeLog(selectedTaskStep?.Message || selectedTaskStep?.message || 'Agent 未返回具体错误，请检查下方 ERROR 事件和 Agent 日志。') }}</pre><small>所属任务：{{ taskTitle(taskObject(selectedTaskFlowDetail)) }} · #{{ taskObject(selectedTaskFlowDetail)?.ID || taskObject(selectedTaskFlowDetail)?.id }}</small></div><article v-for="(event,index) in selectedTaskEvents" :key="event.ID || event.id || index" :class="['task-log-line', state(event.EventType || event.event_type)]"><i>{{ index + 1 }}</i><time>{{ date(event.CreatedAt || event.created_at) }}</time><b>{{ String(event.EventType || event.event_type || 'log').toUpperCase() }}</b><pre>{{ safeLog(event.Content || event.content) }}</pre></article><div v-if="!selectedTaskEvents.length" class="task-log-empty"><b>当前步骤暂无独立日志</b><p>{{ safeLog(selectedTaskStep?.Message || selectedTaskStep?.message || '步骤尚未开始，或 Agent 未上报日志事件。') }}</p></div></div></section></div></section><section v-else class="tc-center" :aria-busy="taskBusy">
+          <nav class="tc-tabs" aria-label="任务状态">
+            <button v-for="[key,label] in taskTabs" :key="key" :class="['tc-tab',key]" :aria-pressed="taskFilter===key" @click="taskFilter=key">
+              <i v-if="key!=='all'"></i>{{ label }}<b v-if="!taskKeyword && taskTypeFilter==='all'">{{ data.taskStats?.[key] ?? '–' }}</b>
+            </button>
+          </nav>
+          <div class="tc-tools">
+            <label class="tc-search"><ConsoleIcon name="search"/><input v-model="taskKeyword" type="search" aria-label="搜索任务" placeholder="任务 ID、名称、步骤、机器、IP 或集群" @keydown.enter="loadTaskPage()" @keydown.esc="taskKeyword=''"></label>
+            <select v-model="taskTypeFilter" aria-label="任务类型"><option value="all">全部类型</option><option value="mysql_install">MySQL 安装</option><option value="mysql_uninstall">MySQL 卸载</option><option value="mysql_upgrade">MySQL 升级</option><option value="mysql_topology">MySQL 拓扑</option><option value="mysql_cluster_upgrade">集群滚动升级</option><option value="mysql_cluster_bootstrap">集群初始化</option><option value="batch_operation">批量业务操作</option><option value="architecture_adjustment">架构调整</option><option value="ai_workflow">AI 运维工作流</option><option value="flamegraph">Linux 火焰图</option><option value="exec">自动化命令</option><option value="platform_operation">平台操作</option></select>
+            <button type="button" class="tc-link" :disabled="!taskFiltered" @click="resetTaskFilters">重置</button>
+            <span class="tc-total">共 {{ taskTotal }} 条</span><details class="task-cleanup-more" @keydown.esc="$event.currentTarget.open=false" @focusout="!$event.currentTarget.contains($event.relatedTarget) && ($event.currentTarget.open=false)"><summary>更多清理<i aria-hidden="true">⌄</i></summary><div class="task-cleanup-menu"><button type="button" :disabled="!taskTotal || !taskFiltered || taskBusy || taskDeleting || !!taskListError" @click="$event.currentTarget.closest('details').open=false;deleteTaskRecords('filtered')"><b>清理当前筛选结果</b><small>仅处理当前类型、状态和搜索结果</small></button><button type="button" class="danger" :disabled="!Number(data.taskStats?.all || taskTotal) || taskBusy || taskDeleting || !!taskListError" @click="$event.currentTarget.closest('details').open=false;deleteTaskRecords('all')"><b>清理全部任务记录</b><small>运行中和等待中的任务会安全保留</small></button></div></details>
+          </div>
+          <div v-if="selectedTaskIDs.length" class="tc-selection"><div class="task-bulk-summary">已选 {{ selectedTaskIDs.length }} 条</div>
+            <button class="tc-link" @click="selectedTaskIDs=[]">取消选择</button><button class="tc-remove" :disabled="taskDeleting || taskBusy" @click="deleteTaskRecords('selected')">{{ taskDeleting ? '清理中…' : '清理选中' }}</button>
+          </div>
+          <div v-if="taskListError" class="tc-issue" role="alert">{{ errorSummary(taskListError) }} <button class="tc-link" @click="loadTaskPage()">重试</button></div>
+          <TaskTable v-else :items="filteredTasks" :machines="data.machines" :state="state" :date="date" :page="taskPage" :total="taskTotal" :page-size="taskPageSize" :now="taskUpdated" @select="openTaskDetail" @page="changeTaskPage" />
+        </section></template>
         <template v-else-if="active === 'packages'">
           <section class="panel package-panel">
             <div class="panel-head"><div><h3>安装包仓库</h3><p>统一管理 MySQL、路由、中间件、备份和诊断工具，保存版本、来源与 SHA-256 校验信息。</p></div></div>
@@ -4627,7 +4954,7 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
       <div v-if="showMachineDetail && selectedMachine" class="modal-mask machine-detail-dashboard-mask"><form class="modal machine-detail-dashboard" @submit.prevent="saveMachine"><div class="modal-head"><div><p>机器详情</p><h2>{{ selectedMachine.Name || selectedMachine.name }}</h2></div><button type="button" @click="showMachineDetail = false">×</button></div><div class="dashboard-body"><section class="machine-profile-grid"><p><small>机器状态</small><span :class="['status', machineStatus(selectedMachine).code]">{{ machineStatus(selectedMachine).label }}</span></p><p><small>所属集群</small><b>{{ machineCluster(selectedMachine) }}</b></p><p><small>关联凭证</small><b>{{ selectedMachine.CredentialID || selectedMachine.credential_id || '未分配' }}</b></p><p><small>Agent 安装目录</small><b>{{ machineAgentInstallDir(selectedMachine) }}</b></p></section><section class="machine-data"><div><span><b>静态资产</b><small>主机与 MySQL 配置快照</small></span><button type="button" class="text-button" @click="collectMachineStaticInfo">重新采集</button></div><dl v-if="machineStaticInfo" class="asset-grid"><template v-for="row in staticRows(machineStaticInfo)" :key="row[0]"><dt>{{ row[0] }}</dt><dd>{{ row[1] }}</dd></template></dl><p v-else>尚未采集静态信息。</p></section><section class="machine-data"><div><span><b>动态指标</b><small>Agent 最近一次上报的数据</small></span><button type="button" class="text-button" @click="loadMachineDynamicInfo">刷新指标</button></div><div v-if="machineDynamicInfo" class="metric-summary"><span>心跳：{{ machineDynamicInfo.HeartbeatState || machineDynamicInfo.heartbeat_state || '—' }}</span><span>{{ dynamicMetrics(machineDynamicInfo).length }} 项指标</span></div><table v-if="machineDynamicInfo && dynamicMetrics(machineDynamicInfo).length" class="metric-table"><thead><tr><th>指标</th><th>分类</th><th>值</th><th>状态</th><th>采集时间</th></tr></thead><tbody><tr v-for="metric in dynamicMetrics(machineDynamicInfo)" :key="metric.Name || metric.name"><td>{{ metric.Name || metric.name }}</td><td>{{ metric.Category || metric.category || '主机' }}</td><td class="metric-value">{{ metricValue(metric) }}</td><td><span :class="['status', (metric.Success ?? metric.success) ? 'success' : 'error']">{{ (metric.Success ?? metric.success) ? '成功' : '失败' }}</span></td><td>{{ date(metric.CollectedAt || metric.collected_at) }}</td></tr></tbody></table><p v-else-if="machineDynamicInfo">当前 Agent 未上报动态指标。</p><p v-else>点击“刷新指标”从 Agent 获取最新动态数据。</p></section><section class="edit-section"><b>连接与归属</b><label>机器名称<input v-model="selectedMachine.Name" required></label><label>IP 地址<input v-model="selectedMachine.IP" required></label><div class="form-row"><label>SSH 端口<input v-model.number="selectedMachine.SSHPort" type="number" required></label><label>SSH 用户<input v-model="selectedMachine.SSHUser" required></label></div><div class="machine-tools"><label>分配至集群<select v-model="selectedMachineCluster"><option value="">选择集群</option><option v-for="cluster in data.clusters" :key="cluster.Name || cluster.name" :value="cluster.Name || cluster.name">{{ cluster.Name || cluster.name }}</option></select></label><button type="button" class="secondary" :disabled="!selectedMachineCluster" @click="assignMachineCluster">分配集群</button></div></section><p v-if="machineInfoError" class="machine-info-error">{{ errorSummary(machineInfoError) }}</p></div><div class="modal-actions"><button type="button" class="danger-button" @click="deleteMachine">删除机器</button><button type="button" class="secondary" @click="showMachineDetail = false">取消</button><button class="primary">保存修改</button></div></form></div>
       <div v-if="showMySQLInstall" class="modal-mask" @click.self="showMySQLInstall=false"><form class="modal mysql-install-modal" @submit.prevent="createMySQLInstall"><div class="modal-head"><div><p>MySQL 管理</p><h2>创建安装任务</h2></div><button type="button" @click="showMySQLInstall=false">×</button></div><p class="form-note">安装版本来自 Manager 当前 MySQL 安装包库；提交时仍会校验目标机器的 Linux 架构与 glibc 兼容性。</p><section class="install-section"><h3>实例基础信息</h3><label>目标机器<select v-model="mysqlInstallForm.machine" required><option value="">选择机器</option><option v-for="m in data.machines" :key="m.ID||m.id" :value="m.IP||m.ip">{{ m.Name||m.name }} · {{ m.IP||m.ip }}</option></select></label><label>MySQL 安装版本<select v-model="mysqlInstallForm.package_name"><option value="">自动选择兼容版本</option><option v-for="pkg in data.mysqlPackages" :key="pkg.file_name" :value="pkg.file_name">{{ pkg.version }} · {{ pkg.arch }} · glibc {{ pkg.glibc_version }}</option></select></label><p v-if="!data.mysqlPackages.length" class="form-note">安装包库中没有可选 MySQL 包，请先在安装包管理中上传。</p><div class="form-row"><label>MySQL 端口<input v-model.number="mysqlInstallForm.port" type="number" min="1" required></label><label>server_id<input v-model.number="mysqlInstallForm.server_id" type="number" min="1" required></label></div><div class="form-row"><label>MySQL 运行用户<input v-model="mysqlInstallForm.mysql_user" required></label><label>参数 Profile<input v-model="mysqlInstallForm.profile" required></label></div><label>root 密码<input v-model="mysqlInstallForm.root_password" type="password" required></label></section><details class="install-section" open><summary>目录与运行文件</summary><p>所有路径均可选；留空时使用 CLI 的默认规则。</p><label>实例根目录<input v-model="mysqlInstallForm.instance_dir" placeholder="/data/3306"></label><div class="form-row"><label>数据目录<input v-model="mysqlInstallForm.data_dir" placeholder="实例根目录/data"></label><label>binlog 目录<input v-model="mysqlInstallForm.binlog_dir" placeholder="实例根目录/binlog"></label></div><div class="form-row"><label>redo 目录<input v-model="mysqlInstallForm.redo_dir" placeholder="实例根目录/redo"></label><label>undo 目录<input v-model="mysqlInstallForm.undo_dir" placeholder="实例根目录/undo"></label></div><div class="form-row"><label>tmp 目录<input v-model="mysqlInstallForm.tmp_dir" placeholder="实例根目录/tmp"></label><label>安装目录<input v-model="mysqlInstallForm.base_dir" placeholder="/usr/local/mysql"></label></div><label>my.cnf 路径<input v-model="mysqlInstallForm.my_cnf_path" placeholder="实例根目录/my.cnf"></label><div class="form-row"><label>Socket 文件<input v-model="mysqlInstallForm.socket_path" placeholder="数据目录/mysql.sock"></label><label>错误日志<input v-model="mysqlInstallForm.error_log" placeholder="数据目录/mysqld.log"></label></div><div class="form-row"><label>PID 文件<input v-model="mysqlInstallForm.pid_file" placeholder="数据目录/mysqld.pid"></label><label>字符集目录<input v-model="mysqlInstallForm.character_sets_dir" placeholder="安装目录/share/charsets"></label></div><label>插件目录<input v-model="mysqlInstallForm.plugin_dir" placeholder="安装目录/lib/plugin"></label></details><details class="install-section"><summary>初始化账号与权限</summary><p>每个账号的权限可单独选择；保存的“预设账号”会自动带入此处。</p><article v-for="account in mysqlInstallForm.accounts" :key="account.role" class="mysql-account"><div><b>{{ account.role }}</b><label class="switch"><input v-model="account.enabled" type="checkbox"><span>启用</span></label></div><div class="form-row"><label>用户名<input v-model="account.username" :placeholder="account.role"></label><label>密码<input v-model="account.password" type="password" placeholder="默认 3306niubi"></label></div><label>允许来源 Host<input v-model="account.host" placeholder="默认 %"></label><div class="privilege-picker"><b>权限选择</b><label v-for="privilege in mysqlPrivilegeOptions" :key="privilege"><input v-model="account.privileges" type="checkbox" :value="privilege"> {{ privilege }}</label></div></article></details><div class="modal-actions"><button type="button" class="secondary" @click="showMySQLInstall=false">取消</button><button class="primary">创建安装任务</button></div></form></div>
       <div v-if="showMySQLTask && mysqlTaskDetail" class="modal-mask"><section class="modal flow-modal"><div class="modal-head"><div><p>MySQL 安装流程</p><h2>{{ mysqlTaskDetail.MachineName || mysqlTaskDetail.machine_name || mysqlInstallForm.machine }}</h2></div><button type="button" @click="showMySQLTask=false">×</button></div><p class="form-note">任务：{{ mysqlTaskDetail.Task?.ID || mysqlTaskDetail.task?.id }} · 状态：{{ mysqlTaskDetail.Task?.Status || mysqlTaskDetail.task?.status }}</p><div class="flow-step" v-for="step in (mysqlTaskDetail.Steps || mysqlTaskDetail.steps || [])" :key="step.ID || step.id"><i :class="state(step.Status || step.status)">{{ ['success','completed'].includes(state(step.Status || step.status)) ? '✓' : ['failed','error'].includes(state(step.Status || step.status)) ? '!' : '…' }}</i><div class="flow-content"><b>{{ step.StepName || step.step_name }}</b><span>{{ step.Status || step.status }}</span><small v-if="step.Error || step.error" class="ui-error-summary">{{ errorSummary(step.Error || step.error) }}</small></div></div><div class="modal-actions"><button class="secondary" @click="refreshMySQLTask">刷新进度</button><button class="primary" @click="showMySQLTask=false">完成</button></div></section></div>
-      <section v-if="active === 'clusters'" :class="['cluster-dashboard', { 'cluster-overview-mode': data.clusterSection==='overview', 'cluster-machine-mode': data.clusterSection==='machines', 'cluster-instance-mode': data.clusterSection==='instances', 'cluster-performance-mode': data.clusterSection==='performance', 'cluster-sql-diagnostic-mode': data.clusterSection==='sql-diagnostics' }]">
+      <section v-if="active === 'clusters'" :inert="menuOpen" :class="['cluster-dashboard', { 'cluster-overview-mode': data.clusterSection==='overview', 'cluster-machine-mode': data.clusterSection==='machines', 'cluster-instance-mode': data.clusterSection==='instances', 'cluster-performance-mode': data.clusterSection==='performance', 'cluster-sql-diagnostic-mode': data.clusterSection==='sql-diagnostics' }]">
         <aside v-if="selectedClusterDetail" class="cluster-context-nav">
           <div class="context-cluster"><b>{{ selectedClusterDetail.Name || selectedClusterDetail.name }}</b><small>集群 ID：{{ selectedClusterDetail.ID || selectedClusterDetail.id || '—' }}</small><span :class="['cluster-health', clusterAgentHealth(selectedClusterDetail).code]"><i></i>{{ clusterAgentHealth(selectedClusterDetail).label }}</span></div>
           <button :class="{active: (data.clusterSection || 'overview')==='overview'}" type="button" @click="stopPerformanceAutoRefresh(); stopClusterTopologyAutoRefresh(); data.clusterSection='overview'; refresh()">概览</button>
@@ -5081,7 +5408,7 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
 <div v-if="showClusterEditor" class="modal-mask" @click.self="showClusterEditor=false"><form class="modal cluster-editor" @submit.prevent="saveCluster"><div class="modal-head"><div><p>集群管理</p><h2>{{ clusterForm.old_name ? '修改集群' : '创建集群' }}</h2></div><button type="button" @click="showClusterEditor=false">×</button></div><label>集群名称<input v-model.trim="clusterForm.name" required placeholder="mysql-prod-a"></label><label>集群描述<textarea v-model.trim="clusterForm.description" rows="4" placeholder="例如：生产订单库主从集群"></textarea></label><p class="form-note">创建后可在机器详情中分配机器；重命名会同步更新已有成员的集群归属。</p><div class="modal-actions"><button type="button" class="secondary" @click="showClusterEditor=false">取消</button><button class="primary">{{ clusterForm.old_name ? '保存修改' : '创建集群' }}</button></div></form></div>
       <div v-if="showClusterCleanup && clusterCleanupResult" class="modal-mask"><section class="modal cluster-cleanup-modal"><div class="modal-head"><div><p>集群一键清理</p><h2>{{ clusterCleanupResult.Cluster || clusterCleanupResult.cluster }}</h2></div><button type="button" @click="showClusterCleanup=false">×</button></div><div class="cleanup-summary"><b>已处理 {{ (clusterCleanupResult.Items || clusterCleanupResult.items || []).length }} 台机器</b><span :class="['status', (clusterCleanupResult.Failed || clusterCleanupResult.failed) ? 'error' : 'success']">{{ (clusterCleanupResult.Failed || clusterCleanupResult.failed) ? '失败 ' + (clusterCleanupResult.Failed || clusterCleanupResult.failed) + ' 台' : '全部完成' }}</span></div><div class="cleanup-result"><article v-for="item in (clusterCleanupResult.Items || clusterCleanupResult.items || [])" :key="item.MachineID || item.machine_id"><div><b>{{ item.Name || item.name }}</b><small>{{ item.IP || item.ip }}</small></div><span>{{ (item.MySQLPorts || item.mysql_ports || []).length ? 'MySQL：' + (item.MySQLPorts || item.mysql_ports || []).join('、') : '无 MySQL 实例' }}</span><span>{{ (item.AgentUninstalled ?? item.agent_uninstalled) ? 'Agent 已卸载' : 'Agent 未卸载' }}</span><span>{{ (item.LocalCleaned ?? item.local_cleaned) ? '本地记录已清理' : '本地记录未清理' }}</span><small v-if="item.Error || item.error" class="cleanup-error">{{ errorSummary(item.Error || item.error, 140) }}</small></article></div><div class="modal-actions"><button class="primary" @click="showClusterCleanup=false">完成</button></div></section></div>
       <div v-if="agentActionDialog" class="modal-mask agent-action-mask" @click.self="!agentActionSubmitting && closeAgentAction(true)"><form class="modal agent-action-modal" @submit.prevent="submitAgentAction"><div class="modal-head"><div><p>Agent 运维操作</p><h2>{{ agentActionDialog.title }}</h2></div><button type="button" :disabled="agentActionSubmitting" @click="closeAgentAction(true)">×</button></div><div class="agent-action-target"><span>目标机器</span><b>{{ agentActionDialog.name }}</b><small>{{ agentActionDialog.ip }}</small></div><p :class="['agent-action-description', { danger: agentActionDialog.danger }]">{{ agentActionDialog.description }}</p><section v-if="agentActionSubmitting" class="agent-action-running"><div><i></i><span><b>{{ agentActionDialog.type === 'upgrade' ? '正在升级 Agent' : '正在执行操作' }}</b><small>{{ agentActionDialog.type === 'upgrade' ? '优先通过在线任务通道升级；Agent 离线时自动改用 SSH，完成替换、重启与新版本心跳校验。' : '请求已经提交，请等待执行结果。' }}</small></span><time>{{ agentActionElapsed }} 秒</time></div><progress></progress></section><p v-if="agentActionError" class="agent-action-inline-error"><b>操作失败</b><span>{{ agentActionError }}</span><small>完整执行日志请在任务中心查看；可修正问题后再次提交。</small></p><label v-if="agentActionDialog.inputLabel" class="agent-action-input">{{ agentActionDialog.inputLabel }}<input v-model="agentActionInput" :placeholder="agentActionDialog.expected || ''" type="text" :disabled="agentActionSubmitting" autofocus><small v-if="agentActionDialog.expected">请输入：<code>{{ agentActionDialog.expected }}</code></small></label><div class="modal-actions"><button type="button" class="secondary" :disabled="agentActionSubmitting" @click="closeAgentAction(true)">取消</button><button :class="agentActionDialog.danger ? 'danger-button' : 'primary'" :disabled="agentActionSubmitting">{{ agentActionSubmitting ? (agentActionDialog.type === 'upgrade' ? '升级中，请稍候…' : '处理中…') : agentActionDialog.confirm }}</button></div></form></div>
-      <section v-if="active === 'manager'" class="panel manager-upgrade-center"><div class="manager-upgrade-head"><div><span>MANAGER VERSION CONTROL</span><h3>Manager 版本升级</h3><p>运行控制与自身版本升级统一在 Manager 控制台管理。</p></div><div class="upgrade-head-side"><div class="upgrade-version-summaries"><div class="upgrade-latest-summary secondary"><small>当前运行版本</small><b>{{ upgradeOverview.manager_version || data.manager.version || '尚未上报' }}</b></div><div class="upgrade-latest-summary"><small>平台最高版本</small><b>{{ upgradeOverview.manager_latest_version || upgradeOverview.manager_version || '尚未识别' }}</b></div></div><button type="button" class="secondary" @click="active='packages';packageForm.category='gmha-manager'">管理 Manager 制品</button></div></div><div v-if="upgradeOverview.manager_packages.length" class="manager-upgrade-body"><div class="upgrade-package-list"><label v-for="pkg in upgradeOverview.manager_packages" :key="pkg.name" :class="['upgrade-package-option',{selected:upgradeForm.manager_package===pkg.name,blocked:pkg.relation!=='upgrade'}]"><input v-model="upgradeForm.manager_package" type="radio" :value="pkg.name" @change="managerUpgradePackageChanged"><span><b>{{ pkg.version || '版本未知' }}<em v-if="pkg.latest" class="upgrade-latest-mark">平台最高</em></b><small>{{ pkg.name }}</small><em>{{ pkg.arch }} · {{ packageSize(pkg.size) }} · SHA {{ packageChecksum(pkg.sha256) }}</em></span><strong :class="pkg.relation">{{ pkg.relation==='upgrade' ? '可升级' : pkg.relation==='current' ? '当前版本' : pkg.relation==='downgrade' ? '低于当前版本' : '无法比较' }}</strong></label></div><section class="upgrade-version-decision"><div><small>当前运行版本</small><b>{{ upgradeOverview.manager_version || data.manager.version || '未知' }}</b></div><i>→</i><div><small>默认目标（最高制品）</small><b>{{ selectedManagerUpgradePackage()?.version || '尚未选择' }}</b></div><span :class="selectedManagerUpgradePackage()?.relation || 'unselected'">{{ !selectedManagerUpgradePackage() ? '等待选择制品' : selectedManagerUpgradePackage().relation==='upgrade' ? '版本检查通过' : selectedManagerUpgradePackage().relation==='current' ? '无需重复升级' : selectedManagerUpgradePackage().relation==='downgrade' ? '禁止降级' : '版本格式无法识别' }}</span></section><div class="upgrade-steps"><span><i>1</i>运行环境预检</span><b>→</b><span><i>2</i>候选程序验版</span><b>→</b><span><i>3</i>备份当前程序</span><b>→</b><span><i>4</i>原子替换</span><b>→</b><span><i>5</i>重启健康检查</span></div><footer class="upgrade-submit-bar"><div><b>升级会短暂中断 Manager 服务</b><small>当前程序：{{ upgradeOverview.storage?.manager_executable || '运行中的 gmha 文件' }}；失败时自动恢复同目录备份。</small></div><button type="button" class="primary" :disabled="upgradeSubmitting || selectedManagerUpgradePackage()?.relation!=='upgrade' || !data.manager.running" @click="startManagerUpgrade">{{ upgradeSubmitting ? '正在提交…' : '确认升级 Manager' }}</button></footer></div><div v-else class="agent-upgrade-empty"><span>▣</span><div><b>尚未上传 Manager 升级制品</b><small>上传带版本号的 Manager Linux 可执行文件后，这里会显示当前版本、目标版本和升级关系。</small><code>{{ upgradeOverview.storage?.manager_package_dir || 'software/gmha-manager' }}</code></div><button type="button" class="primary" @click="active='packages';packageForm.category='gmha-manager'">上传 Manager 制品</button></div><details class="component-upgrade-history"><summary>最近 Manager 升级记录 <span>{{ upgradeJobs.filter(item=>item.component==='manager').length }} 条</span></summary><div><p v-for="job in upgradeJobs.filter(item=>item.component==='manager').slice(0,5)" :key="job.id"><b>{{ job.current_version }} → {{ job.target_version }}</b><small>{{ date(job.created_at) }} · {{ job.package_name }}</small><span :class="['status',job.status]">{{ upgradeStatusLabel(job.status) }}</span></p><p v-if="!upgradeJobs.some(item=>item.component==='manager')" class="empty">暂无 Manager 升级记录。</p></div></details></section>
+      <section v-if="active === 'manager'" class="panel manager-upgrade-center"><ReleasePanel v-if="hasPermission('platform.manage')" component="manager" :overview="upgradeOverview" :request="requestRelease" :compare="compareUpgradeVersions" /><div class="manager-upgrade-head"><div><span>MANAGER VERSION CONTROL</span><h3>Manager 版本升级</h3><p>运行控制与自身版本升级统一在 Manager 控制台管理。</p></div><div class="upgrade-head-side"><div class="upgrade-version-summaries"><div class="upgrade-latest-summary secondary"><small>当前运行版本</small><b>{{ upgradeOverview.manager_version || data.manager.version || '尚未上报' }}</b></div><div class="upgrade-latest-summary"><small>平台最高版本</small><b>{{ upgradeOverview.manager_latest_version || upgradeOverview.manager_version || '尚未识别' }}</b></div></div><button type="button" class="secondary" @click="active='packages';packageForm.category='gmha-manager'">管理 Manager 制品</button></div></div><div v-if="upgradeOverview.manager_packages.length" class="manager-upgrade-body"><div class="upgrade-package-list"><label v-for="pkg in upgradeOverview.manager_packages" :key="pkg.name" :class="['upgrade-package-option',{selected:upgradeForm.manager_package===pkg.name,blocked:pkg.relation!=='upgrade'}]"><input v-model="upgradeForm.manager_package" type="radio" :value="pkg.name" @change="managerUpgradePackageChanged"><span><b>{{ pkg.version || '版本未知' }}<em v-if="pkg.latest" class="upgrade-latest-mark">平台最高</em></b><small>{{ pkg.name }}</small><em>{{ pkg.arch }} · {{ packageSize(pkg.size) }} · SHA {{ packageChecksum(pkg.sha256) }}</em></span><strong :class="pkg.relation">{{ pkg.relation==='upgrade' ? '可升级' : pkg.relation==='current' ? '当前版本' : pkg.relation==='downgrade' ? '低于当前版本' : '无法比较' }}</strong></label></div><section class="upgrade-version-decision"><div><small>当前运行版本</small><b>{{ upgradeOverview.manager_version || data.manager.version || '未知' }}</b></div><i>→</i><div><small>默认目标（最高制品）</small><b>{{ selectedManagerUpgradePackage()?.version || '尚未选择' }}</b></div><span :class="selectedManagerUpgradePackage()?.relation || 'unselected'">{{ !selectedManagerUpgradePackage() ? '等待选择制品' : selectedManagerUpgradePackage().relation==='upgrade' ? '版本检查通过' : selectedManagerUpgradePackage().relation==='current' ? '无需重复升级' : selectedManagerUpgradePackage().relation==='downgrade' ? '禁止降级' : '版本格式无法识别' }}</span></section><div class="upgrade-steps"><span><i>1</i>运行环境预检</span><b>→</b><span><i>2</i>候选程序验版</span><b>→</b><span><i>3</i>备份当前程序</span><b>→</b><span><i>4</i>原子替换</span><b>→</b><span><i>5</i>重启健康检查</span></div><footer class="upgrade-submit-bar"><div><b>升级会短暂中断 Manager 服务</b><small>当前程序：{{ upgradeOverview.storage?.manager_executable || '运行中的 gmha 文件' }}；失败时自动恢复同目录备份。</small></div><button type="button" class="primary" :disabled="upgradeSubmitting || selectedManagerUpgradePackage()?.relation!=='upgrade' || !data.manager.running" @click="startManagerUpgrade">{{ upgradeSubmitting ? '正在提交…' : '确认升级 Manager' }}</button></footer></div><div v-else class="agent-upgrade-empty"><span>▣</span><div><b>尚未上传 Manager 升级制品</b><small>从在线版本下载，或上传匹配当前系统和架构的 Manager 可执行文件。</small><code>{{ upgradeOverview.storage?.manager_package_dir || 'software/gmha-manager' }}</code></div><button type="button" class="primary" @click="active='packages';packageForm.category='gmha-manager'">上传 Manager 制品</button></div><details class="component-upgrade-history"><summary>最近 Manager 升级记录 <span>{{ upgradeJobs.filter(item=>item.component==='manager').length }} 条</span></summary><div><p v-for="job in upgradeJobs.filter(item=>item.component==='manager').slice(0,5)" :key="job.id"><b>{{ job.current_version }} → {{ job.target_version }}</b><small>{{ date(job.created_at) }} · {{ job.package_name }}</small><span :class="['status',job.status]">{{ upgradeStatusLabel(job.status) }}</span></p><p v-if="!upgradeJobs.some(item=>item.component==='manager')" class="empty">暂无 Manager 升级记录。</p></div></details></section>
       <div v-if="showBatchOnboard" class="modal-mask machine-bulk-mask" @click.self="!batchOnboardRunning && (showBatchOnboard=false)">
         <form class="modal batch-onboard-modal" @submit.prevent="submitBatchOnboard">
           <div class="modal-head"><div><p>批量机器纳管</p><h2>一次添加多台机器</h2></div><button type="button" :disabled="batchOnboardRunning" @click="showBatchOnboard=false">×</button></div>
@@ -5143,7 +5470,7 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
     </template>
   `
 }).component('TaskTable', {
-  props: ['items', 'machines', 'state', 'date', 'page', 'total', 'pageSize'],
+  props: ['items', 'machines', 'state', 'date', 'page', 'total', 'pageSize', 'now'],
   emits: ['select', 'page'],
   methods: {
     typeLabel(value) { return ({ exec: '远程命令', collect_machine_info: '机器信息采集', collect_static_info: '静态资产采集', mysql_install: 'MySQL 安装', mysql_uninstall: 'MySQL 卸载', mysql_topology: 'MySQL 拓扑采集', mysql_upgrade: 'MySQL 升级', mysql_cluster_upgrade: 'MySQL 集群滚动升级', mysql_cluster_bootstrap: 'MySQL 集群初始化', batch_operation: '批量业务操作', ai_workflow: 'AI 运维工作流', architecture_adjustment: 'MySQL 架构调整', agent_recovery: 'Agent 恢复', platform_operation: '平台操作', flamegraph: 'Linux 火焰图' })[String(value || '').toLowerCase()] || value || '未知任务' },
@@ -5161,7 +5488,8 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
       return ({ exec: spec.display_name || '执行远程命令', collect_machine_info: '采集机器运行信息', collect_static_info: '采集机器静态资产', mysql_install: `部署 MySQL${port}`, mysql_uninstall: `卸载 MySQL${port}`, mysql_topology: '采集 MySQL 拓扑', mysql_upgrade: `升级 MySQL${port}`, mysql_cluster_upgrade: spec.display_name || 'MySQL 集群不停机滚动升级', mysql_cluster_bootstrap: spec.display_name || '批量安装并初始化架构', batch_operation: spec.display_name || '批量业务操作', ai_workflow: spec.display_name || 'AI 运维工作流', architecture_adjustment: '执行 MySQL 架构调整', platform_operation: spec.display_name || '平台操作', flamegraph: '生成 Linux 火焰图' })[type] || this.typeLabel(type)
     },
     statusLabel(value) { return ({ pending: '等待执行', sent: '已下发', running: '执行中', success: '执行成功', completed: '执行成功', failed: '执行失败', error: '执行失败', skipped: '已跳过' })[this.state(value)] || value || '未知' },
-    progress(item) { return Number(item.ProgressPercent ?? item.progress_percent ?? 0) },
+    taskTiming,
+    progress(item) { return Math.max(0,Math.min(100,Number(item.ProgressPercent ?? item.progress_percent) || 0)) },
     targetMachine(item) {
       const id = item.MachineID || item.machine_id
       const ip = item.MachineIP || item.machine_ip
@@ -5186,5 +5514,29 @@ if (!confirm(`确认向集群 ${cluster} 的集群内所有机器创建 MySQL �
     },
     deleteRecord(item) { this.$root.deleteTaskRecord(item) }
   },
-  template: `<table class="task-table task-tree-table"><thead><tr><th class="task-select-column"><input type="checkbox" aria-label="选择当前页已完成任务" :checked="allPageSelected()" :indeterminate="somePageSelected()" @change="togglePageSelection"></th><th>任务</th><th>操作对象</th><th>归属集群</th><th>状态</th><th>执行进度</th><th>创建时间</th><th>操作</th></tr></thead><tbody><tr v-for="item in items" :key="item.ID || item.id" :class="['task-tree-parent',{selected:isSelected(item)}]"><td class="task-select-cell"><input type="checkbox" :aria-label="'选择任务 '+(item.ID || item.id)" :checked="isSelected(item)" :disabled="!canDelete(item)" @change="toggleSelection(item)"></td><td class="task-name-cell"><div class="task-tree-name"><span class="task-tree-spacer"></span><button class="task-name-link" @click="$emit('select',item)"><span class="task-type-glyph">⌁</span><span><b>{{ title(item) }}</b><small>{{ categoryLabel(item) }} · #{{ item.ID || item.id }}</small></span></button></div></td><td class="task-machine-cell"><b>{{ targetName(item) }}</b><small>对象编号：{{ targetCode(item) }}</small><small v-if="targetIP(item)!=='—'">IP：{{ targetIP(item) }}</small></td><td><span :class="['cluster-label', {unassigned:targetCluster(item)==='未分配集群'}]">{{ targetCluster(item) }}</span></td><td><span :class="['status', state(item.Status || item.status)]">{{ statusLabel(item.Status || item.status) }}</span></td><td class="task-progress-cell"><div class="progress"><i :style="{ width: progress(item) + '%' }"></i></div><span>{{ progress(item) }}%</span><small v-if="item.CurrentStep || item.current_step">{{ item.CurrentStep || item.current_step }}</small></td><td>{{ date(item.CreatedAt || item.created_at) }}</td><td class="task-row-actions"><button class="text-button" @click="$emit('select',item)">查看详情</button><button v-if="canDelete(item)" class="danger-link" @click.stop="deleteRecord(item)">删除记录</button></td></tr><tr v-if="!items.length"><td colspan="8" class="empty">暂无用户业务任务。</td></tr></tbody></table><div v-if="$root.selectedTaskIDs.length" class="task-selection-summary"><b>已选任务记录</b><span v-for="id in $root.selectedTaskIDs" :key="id">#{{ id }}</span></div><div class="pager task-pager"><div class="task-page-size"><span>每页</span><select :value="pageSize" aria-label="每页任务数量" @change="$root.changeTaskPageSize($event.target.value)"><option :value="10">10 条</option><option :value="20">20 条</option><option :value="50">50 条</option><option :value="100">100 条</option></select></div><span class="task-page-total">共 {{ total }} 条</span><div class="task-page-buttons"><button :disabled="page <= 1" aria-label="首页" @click="$emit('page',1)">«</button><button :disabled="page <= 1" aria-label="上一页" @click="$emit('page',page-1)">‹</button><button v-for="number in pageNumbers()" :key="number" :class="{active:number===page}" :aria-current="number===page ? 'page' : undefined" @click="$emit('page',number)">{{ number }}</button><button :disabled="page >= pageCount()" aria-label="下一页" @click="$emit('page',page+1)">›</button><button :disabled="page >= pageCount()" aria-label="末页" @click="$emit('page',pageCount())">»</button></div><span class="task-page-current">第 {{ page }} / {{ pageCount() }} 页</span></div>`
+  template: `<template v-if="page">
+    <div class="tc-grid tc-head">
+      <input type="checkbox" aria-label="选择当前页已完成任务" :checked="allPageSelected()" :indeterminate="somePageSelected()" :disabled="!selectableItems().length" @change="togglePageSelection">
+      <span>任务名称 / ID</span><span>操作对象</span><span>状态</span><span>执行进度</span><span>创建时间 / 耗时</span><span>操作</span>
+    </div>
+    <div v-for="item in items" :key="item.ID || item.id" :class="['tc-grid','tc-row',state(item.Status || item.status),{chosen:isSelected(item)}]">
+      <input type="checkbox" :aria-label="'选择任务 '+(item.ID || item.id)" :checked="isSelected(item)" :disabled="!canDelete(item)" @change="toggleSelection(item)">
+      <button class="tc-identity" @click="$emit('select',item)" :title="title(item)+' · '+(item.ID || item.id)">
+        <strong>{{ title(item) }}</strong><small>{{ item.ID || item.id }}</small>
+      </button>
+      <div class="tc-target" :title="[targetName(item),targetIP(item),targetCluster(item)].join(' · ')"><strong :title="targetName(item)">{{ targetName(item) }}</strong>
+        <small>{{ [targetIP(item),targetCluster(item)].filter(x=>x!=='—' && x!=='未分配集群').join(' · ') || categoryLabel(item) }}</small>
+      </div>
+      <span class="tc-state"><i></i>{{ statusLabel(item.Status || item.status) }}</span>
+      <div class="tc-work">
+        <div><span><i :style="{width:progress(item)+'%'}"></i></span><b>{{ progress(item) }}%</b></div>
+        <small :title="item.CurrentStep || item.current_step">{{ item.CurrentStep || item.current_step || '—' }}</small>
+      </div>
+      <div class="tc-when"><time :title="date(item.CreatedAt || item.created_at)">{{ date(item.CreatedAt || item.created_at).replace(/^\\d{4}\\//,'') }}</time><small>{{ taskTiming(item,now) }}</small></div>
+      <button class="tc-link tc-view" @click="$emit('select',item)">{{ state(item.Status || item.status)==='failed' ? '排查失败' : '详情' }} ›</button>
+    </div>
+    <div class="tc-empty" v-if="!items.length"><b>{{ $root.taskBusy ? '正在查询…' : $root.taskFiltered ? '没有匹配的任务' : '暂无业务任务' }}</b>
+      <button class="tc-link" v-if="$root.taskFiltered && !$root.taskBusy" @click="$root.resetTaskFilters()">清除筛选</button>
+    </div>
+    <div class="pager task-pager"><div class="task-page-size"><span>每页</span><select :value="pageSize" aria-label="每页任务数量" @change="$root.changeTaskPageSize($event.target.value)"><option :value="10">10 条</option><option :value="20">20 条</option><option :value="50">50 条</option><option :value="100">100 条</option></select></div><span class="task-page-total">共 {{ total }} 条</span><div class="task-page-buttons"><button :disabled="page <= 1" aria-label="首页" @click="$emit('page',1)">«</button><button :disabled="page <= 1" aria-label="上一页" @click="$emit('page',page-1)">‹</button><button v-for="number in pageNumbers()" :key="number" :class="{active:number===page}" :aria-current="number===page ? 'page' : undefined" @click="$emit('page',number)">{{ number }}</button><button :disabled="page >= pageCount()" aria-label="下一页" @click="$emit('page',page+1)">›</button><button :disabled="page >= pageCount()" aria-label="末页" @click="$emit('page',pageCount())">»</button></div><span class="task-page-current">第 {{ page }} / {{ pageCount() }} 页</span></div></template><template v-else><table class="task-table task-tree-table"><thead><tr><th>任务</th><th>操作对象</th><th>归属集群</th><th>状态</th><th>执行进度</th><th>创建时间</th><th>操作</th></tr></thead><tbody><tr v-for="item in items" :key="item.ID || item.id" :class="['task-tree-parent',{selected:isSelected(item)}]"><td class="task-name-cell"><div class="task-tree-name"><span class="task-tree-spacer"></span><button class="task-name-link" @click="$emit('select',item)"><span class="task-type-glyph">⌁</span><span><b>{{ title(item) }}</b><small>{{ categoryLabel(item) }} · #{{ item.ID || item.id }}</small></span></button></div></td><td class="task-machine-cell"><b>{{ targetName(item) }}</b><small>对象编号：{{ targetCode(item) }}</small><small v-if="targetIP(item)!=='—'">IP：{{ targetIP(item) }}</small></td><td><span :class="['cluster-label', {unassigned:targetCluster(item)==='未分配集群'}]">{{ targetCluster(item) }}</span></td><td><span :class="['status', state(item.Status || item.status)]">{{ statusLabel(item.Status || item.status) }}</span></td><td class="task-progress-cell"><div class="progress"><i :style="{ width: progress(item) + '%' }"></i></div><span>{{ progress(item) }}%</span><small v-if="item.CurrentStep || item.current_step">{{ item.CurrentStep || item.current_step }}</small></td><td>{{ date(item.CreatedAt || item.created_at) }}</td><td class="task-row-actions"><button class="text-button" @click="$emit('select',item)">查看详情</button><button v-if="canDelete(item)" class="danger-link" @click.stop="deleteRecord(item)">删除记录</button></td></tr><tr v-if="!items.length"><td colspan="8" class="empty">暂无用户业务任务。</td></tr></tbody></table></template>`
 }).mount('#app')

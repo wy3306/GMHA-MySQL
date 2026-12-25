@@ -39,6 +39,7 @@ type HARepository interface {
 
 // HAService 是高可用服务，负责故障转移规划和执行、VIP 管理、候选评分。
 type HAService struct {
+	alerts                 *AlertService
 	repo                   HARepository
 	machines               machinedomain.Repository
 	instances              MySQLInstanceRepository
@@ -298,6 +299,15 @@ func (s *HAService) StartFailover(ctx context.Context, clusterID string) (hadoma
 	defer func() { _ = s.repo.ReleaseFailoverLock(context.Background(), clusterID, event.FailoverID) }()
 
 	event.Status = hadomain.FailoverStatusFenceOldMaster
+	if s.machines != nil {
+		if e := s.promoteFenced(ctx, &event); e != nil {
+			return s.fail(ctx, event, e.Error(), "HIGH", "")
+		}
+		event.Status = hadomain.FailoverStatusDone
+		event.Reason = "旧主隔离及 GTID 校验通过，复制已重建"
+		event.FinishedAt = time.Now().UTC()
+		return event, s.repo.SaveFailoverEvent(ctx, event)
+	}
 	if policy.RequireOldMasterFence {
 		return s.fail(ctx, event, "old master fencing executor is not configured; automatic failover stopped by safe-wait-replay-auto", "HIGH", "old master not fenced")
 	}

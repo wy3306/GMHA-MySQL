@@ -104,6 +104,8 @@ func (s *AgentService) List(ctx context.Context) ([]agentdomain.Agent, error) {
 
 // AgentView 是 Agent 的聚合展示视图，关联了机器状态、心跳状态、恢复状态等信息。
 type AgentView struct {
+	Arch              string                       `json:"arch"`
+	TaskConnected     bool                         `json:"task_connected"`
 	Name              string                       `json:"name"`
 	IP                string                       `json:"ip"`
 	Cluster           string                       `json:"cluster"`
@@ -164,7 +166,20 @@ func (s *AgentService) ListViews(ctx context.Context) ([]AgentView, error) {
 	}
 	out := make([]AgentView, 0, len(machines))
 	for _, machine := range machines {
-		view := AgentView{
+		var arch string
+		if s.taskService != nil {
+			if s.taskService.machineInfo != nil {
+				if info, ok, _ := s.taskService.machineInfo.Get(ctx, machine.ID); ok {
+					arch = info.Arch
+				}
+			}
+			if arch == "" && s.taskService.staticInfo != nil {
+				if info, ok, _ := s.taskService.staticInfo.Get(ctx, machine.ID); ok {
+					arch = info.Host.Arch
+				}
+			}
+		}
+		view := AgentView{Arch: normalizeComponentArch(arch),
 			Name:            machine.Name,
 			IP:              machine.IP,
 			Cluster:         machine.Cluster,
@@ -188,7 +203,9 @@ func (s *AgentService) ListViews(ctx context.Context) ([]AgentView, error) {
 			}
 		}
 		if hb, ok := heartbeatByMachineID[machine.ID]; ok {
-			view.Version = hb.Version
+			if hb.Version != "" {
+				view.Version = hb.Version
+			}
 			view.HeartbeatState = string(hb.CurrentState)
 			view.OverallHealth = string(hb.OverallHealth)
 			if !hb.LastHeartbeatAt.IsZero() {
@@ -206,6 +223,9 @@ func (s *AgentService) ListViews(ctx context.Context) ([]AgentView, error) {
 			if status, _, authoritative := machineStatusFromHeartbeat(hb.CurrentState, hb.LastErrorSummary); authoritative {
 				view.MachineStatus = string(status)
 			}
+		}
+		if s.taskService != nil {
+			view.TaskConnected, _ = s.taskService.MachineAgentReady(machine.ID)
 		}
 		if state, ok := recoveryByMachineID[machine.ID]; ok {
 			view.RecoveryState = state
@@ -326,9 +346,18 @@ func (s *AgentService) RetryInstallByIP(ctx context.Context, req agentusecase.In
 	if err != nil {
 		return agentusecase.InstallAgentResponse{}, err
 	}
-	binary, version, err := s.latestAgentBinary(targetOS, targetArch)
+	selectBinary := s.installBinary
+	if agentFound && agent.Version != "" {
+		selectBinary = s.latestAgentBinary
+	}
+	binary, version, err := selectBinary(targetOS, targetArch)
 	if err != nil {
 		return agentusecase.InstallAgentResponse{}, err
+	}
+	if agentFound && agent.Version != "" {
+		if cmp, ok := compareComponentVersions(agent.Version, version); ok && cmp > 0 {
+			return agentusecase.InstallAgentResponse{}, errors.New("重试安装不能降级，请从版本管理单独确认降级")
+		}
 	}
 	req.Version = version
 	return s.installer.Execute(ctx, req, binary)
@@ -485,7 +514,7 @@ func (s *AgentService) upgradeOnlineAgent(ctx context.Context, machine machinedo
 	}
 	versions := make([]string, 0, len(items))
 	for _, item := range items {
-		if _, ok := parseComponentVersion(item.Version); ok {
+		if _, ok := parseComponentVersion(item.Version); ok && agentVersionPattern.MatchString(item.Version) {
 			versions = append(versions, item.Version)
 		}
 	}
@@ -503,8 +532,8 @@ func (s *AgentService) upgradeOnlineAgent(ctx context.Context, machine machinedo
 			byArch[normalizeComponentArch(item.Arch)] = item
 		}
 	}
-	amd64, amdOK := byArch["amd64"]
-	arm64, armOK := byArch["arm64"]
+	amd64, amdOK := byArch["x86_64"]
+	arm64, armOK := byArch["aarch64"]
 	if !amdOK || !armOK {
 		return agentusecase.UpgradeAgentResponse{}, fmt.Errorf("Agent %s 发布不完整：AMD64 与 ARM64 制品必须同时存在", targetVersion)
 	}
@@ -515,8 +544,52 @@ func (s *AgentService) upgradeOnlineAgent(ctx context.Context, machine machinedo
 		return agentusecase.UpgradeAgentResponse{}, err
 	}
 
+	return s.pushAgentPackage(ctx, machine, current, targetVersion, amd64, arm64)
+}
+
+func (s *AgentService) changeOnlinePackage(ctx context.Context, ip string, item PackageItem, from, to string) error {
+	m, ok, e := s.resolveMachineByIP(ctx, ip)
+	if e != nil {
+		return e
+	}
+	if !ok {
+		return errors.New("找不到机器")
+	}
+	if !s.beginAgentUpgrade(m.ID) {
+		return errors.New("该机器已有版本变更任务")
+	}
+	defer s.finishAgentUpgrade(m.ID)
+	a, ok, e := s.repo.GetByMachineID(ctx, m.ID)
+	if e != nil {
+		return e
+	}
+	if !ok {
+		return errors.New("找不到 Agent")
+	}
+	v, ok, e := s.GetViewByIP(ctx, ip)
+	if e != nil {
+		return e
+	}
+	if !ok || !v.TaskConnected {
+		return errors.New("Agent 任务通道不可用")
+	}
+	if e = validateAgentChange(v.Version, item.Version, from, to, 1); e != nil {
+		return e
+	}
+	var amd, arm PackageItem
+	if normalizeComponentArch(item.Arch) == "x86_64" {
+		amd = item
+	} else {
+		arm = item
+	}
+	_, e = s.pushAgentPackage(ctx, m, a, item.Version, amd, arm)
+	return e
+}
+
+func (s *AgentService) pushAgentPackage(ctx context.Context, machine machinedomain.Machine, current agentdomain.Agent, targetVersion string, amd64, arm64 PackageItem) (agentusecase.UpgradeAgentResponse, error) {
 	installDir := agentdomain.ResolveInstallDir(machine.SSHUser, current.InstallDir)
-	managerURL := strings.TrimRight(ResolveManagerHTTPAddrForTarget(s.managerHTTPAddr, machine.IP), "/")
+	base, _, _ := strings.Cut(ResolveManagerHTTPAddrForTarget(s.managerHTTPAddr, machine.IP), ",")
+	managerURL := strings.TrimRight(base, "/")
 	command := onlineAgentUpgradeCommand(installDir, managerURL, targetVersion, amd64, arm64)
 	startedAt := time.Now().UTC()
 	task, err := s.taskService.CreateExecTaskWithOptions(ctx, machine.IP, command, ExecTaskOptions{
@@ -534,6 +607,20 @@ func (s *AgentService) upgradeOnlineAgent(ctx context.Context, machine machinedo
 	}
 	if err := s.heartbeat.WaitForVersionHeartbeat(ctx, machine.ID, targetVersion, startedAt, 45*time.Second); err != nil {
 		return agentusecase.UpgradeAgentResponse{}, fmt.Errorf("Agent 已接收升级，但新版本心跳未确认: %w；请查看 %s/logs/agent.log", err, installDir)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if ready, _ := s.taskService.MachineAgentReady(machine.ID); ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			return agentusecase.UpgradeAgentResponse{}, errors.New("Agent 版本心跳已更新，任务通道未恢复")
+		}
+		select {
+		case <-ctx.Done():
+			return agentusecase.UpgradeAgentResponse{}, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 	current.Version = targetVersion
 	current.State = agentdomain.StateOnline
@@ -556,8 +643,9 @@ case "$arch" in
   aarch64|arm64) url=%s; sha=%s ;;
   *) echo "unsupported Agent architecture: $arch" >&2; exit 1 ;;
 esac
+test -n "$sha" || { echo "Agent 架构与目标包不匹配" >&2; exit 1; }
 candidate="$dir/.agentd.%s.candidate"
-backup="$dir/agentd.backup-%s"
+backup="$dir/agentd.backup-%s-$(date +%%s)"
 mkdir -p "$dir/logs"
 if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 10 --max-time 180 "$url" -o "$candidate"; elif command -v wget >/dev/null 2>&1; then wget -q -T 180 -O "$candidate" "$url"; else echo 'curl or wget is required' >&2; exit 1; fi
 printf '%%s  %%s\n' "$sha" "$candidate" | sha256sum -c -
@@ -571,7 +659,7 @@ dir="$1"; candidate="$2"; backup="$3"
 exec >>"$dir/logs/upgrade.log" 2>&1
 mv -f "$candidate" "$dir/agentd"
 if ! systemctl enable gmha-agent.service >/dev/null 2>&1 || ! systemctl restart gmha-agent.service; then
-  cp -p "$backup" "$dir/agentd"
+  cp -p "$backup" "$candidate" && mv -f "$candidate" "$dir/agentd"
   systemctl restart gmha-agent.service || true
   exit 1
 fi
@@ -990,7 +1078,8 @@ func (s *AgentService) latestAgentBinary(targetOS, targetArch string) ([]byte, s
 			}
 		}
 		if selected != nil {
-			if _, err := s.packages.Verify("gmha-agent", selected.Name); err != nil {
+			verified, err := s.packages.Verify("gmha-agent", selected.Name)
+			if err != nil {
 				return nil, "", err
 			}
 			path, err := s.packages.Open("gmha-agent", selected.Name)
@@ -1001,7 +1090,7 @@ func (s *AgentService) latestAgentBinary(targetOS, targetArch string) ([]byte, s
 			if err != nil {
 				return nil, "", err
 			}
-			if err := validateAgentBinary(data, selected.Arch); err != nil {
+			if err := checkAgentPackage(verified, data); err != nil {
 				return nil, "", err
 			}
 			return data, componentVersion(selected.Version), nil

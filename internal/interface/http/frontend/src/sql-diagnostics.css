@@ -370,3 +370,7 @@
   .sql-detail-meta { grid-template-columns: 1fr; }
   .sql-table-wrap { max-height: none; }
 }
+.sql-diag-live-state > span.failed i { background:#cf3548; box-shadow:0 0 0 3px #fee3e6; }
+.sql-diag-message[role=alert] { align-items:flex-start; flex-wrap:wrap; }
+.sql-diag-message[role=alert] > div { flex:1 1 260px; overflow-wrap:anywhere; line-height:1.7; }
+.sql-diag-message[role=alert] button { font-size:13px; font-weight:600; }

@@ -254,7 +254,7 @@ func isTaskReferenceKey(key string) bool {
 }
 
 func isTrackableTaskID(value string) bool {
-	if strings.HasPrefix(value, "platform-task-") {
+	if strings.HasPrefix(value, "platform-task-") || strings.HasPrefix(value, "recovery-") {
 		return true
 	}
 	if strings.HasPrefix(value, "arch-run-") {

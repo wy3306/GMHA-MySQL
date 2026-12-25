@@ -17,13 +17,79 @@ type TaskRepository struct {
 	db *DB
 }
 
+func (r *TaskRepository) TaskStatusCounts(ctx context.Context) (map[taskdomain.Status]int, error) {
+	rows, err := r.db.QueryContext(ctx, "select status,count(*) from tasks where parent_task_id='' and visibility='user' group by status")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[taskdomain.Status]int)
+	for rows.Next() {
+		var status taskdomain.Status
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		result[status] = count
+	}
+	return result, rows.Err()
+}
+
+func (r *TaskRepository) TaskPageChildren(ctx context.Context, ids []string) (map[string][]taskdomain.Task, error) {
+	result := map[string][]taskdomain.Task{}
+	if len(ids) == 0 {
+		return result, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := r.db.QueryContext(ctx, `select id,parent_task_id,visibility,type,machine_id,agent_id,status,progress_percent,current_step,'{}',created_at,started_at,finished_at from tasks where parent_task_id in (`+sqlPlaceholders(len(args))+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		child, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		result[child.ParentTaskID] = append(result[child.ParentTaskID], child)
+	}
+	return result, rows.Err()
+}
+
 func (r *TaskRepository) ListTaskPage(ctx context.Context, query taskdomain.ListQuery) ([]taskdomain.Task, int, error) {
 	where := []string{"parent_task_id = ''", "visibility = 'user'"}
 	args := make([]any, 0)
 	if keyword := strings.ToLower(strings.TrimSpace(query.Keyword)); keyword != "" {
-		where = append(where, `(lower(id) like ? or lower(type) like ? or lower(machine_id) like ? or lower(current_step) like ? or lower(spec_json) like ?)`)
-		like := "%" + keyword + "%"
-		args = append(args, like, like, like, like, like)
+		// Literal matching also protects filtered cleanup from wildcard expansion.
+		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(keyword) + "%"
+		fields := []string{"id", "type", "machine_id", "current_step"}
+		for _, key := range []string{"display_name", "operation"} {
+			var field string
+			switch r.db.dialect {
+			case DialectPostgres:
+				field = "nullif(spec_json,'')::jsonb->>'" + key + "'"
+			case DialectMySQL:
+				field = "case when json_valid(spec_json) then json_unquote(json_extract(spec_json,'$." + key + "')) end"
+			default:
+				field = "case when json_valid(spec_json) then json_extract(spec_json,'$." + key + "') end"
+			}
+			fields = append(fields, field)
+		}
+		var matches []string
+		for _, field := range fields {
+			matches = append(matches, "lower("+field+") like ? escape '!'")
+			args = append(args, like)
+		}
+		if len(query.MatchingMachines) > 0 {
+			matches = append(matches, "machine_id in ("+sqlPlaceholders(len(query.MatchingMachines))+")")
+			for _, id := range query.MatchingMachines {
+				args = append(args, id)
+			}
+		}
+		where = append(where, "("+strings.Join(matches, " or ")+")")
 	}
 	if len(query.Statuses) > 0 {
 		placeholders := make([]string, len(query.Statuses))
@@ -147,6 +213,9 @@ func (r *TaskRepository) Migrate() error {
 				spec_json like '%"operation":"mgr_status"%'
 				or spec_json like '%"operation":"mgr_member_status"%'
 		   ))`); err != nil {
+		return err
+	}
+	if _, err = r.db.Exec(`create index if not exists idx_tasks_visible_status on tasks(visibility,parent_task_id,status,created_at)`); err != nil {
 		return err
 	}
 	_, err = r.db.Exec(`create index if not exists idx_tasks_parent_created on tasks(parent_task_id, created_at desc)`)
@@ -542,6 +611,17 @@ func (r *TaskRepository) DeleteTaskTree(ctx context.Context, taskID string) erro
 		args[i] = ids[i]
 	}
 	placeholders := sqlPlaceholders(len(ids))
+	// Preserve unassigned, never-started orphan markers only as the legacy
+	// cleanup exception for finished workflows. Live children block the tree.
+	var active int
+	if err := tx.QueryRowContext(ctx, `select count(*) from tasks where id in (`+placeholders+`) and status not in ('success','failed','skipped')
+ and not (parent_task_id<>'' and visibility='internal' and status='running' and agent_id='' and started_at is null
+ and exists(select 1 from tasks root where root.id=? and root.finished_at is not null and root.status in ('success','failed','skipped')))`, append(args, taskID)...).Scan(&active); err != nil {
+		return err
+	}
+	if active != 0 {
+		return errors.New("任务或其子任务仍在等待或执行，已保留整组记录")
+	}
 	for _, table := range []string{"task_events", "task_steps"} {
 		query := fmt.Sprintf(`delete from %s where task_id in (%s)`, table, placeholders)
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {

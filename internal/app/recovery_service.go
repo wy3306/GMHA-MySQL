@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,11 +25,16 @@ type RecoveryExecutor interface {
 // RecoveryService 是自动恢复服务，负责扫描离线 Agent、创建恢复任务、
 // 通过 SSH 检查和重启 Agent 服务、等待心跳恢复。支持冷却抑制机制。
 type RecoveryService struct {
-	repo        recoverydomain.Repository
-	machineRepo machinedomain.Repository
-	agentRepo   agentdomain.Repository
-	heartbeat   *HeartbeatService
-	executor    RecoveryExecutor
+	routeKey     ed25519.PrivateKey
+	Routes       *AgentRoutes
+	tasks        *TaskService
+	httpPort     string
+	missingSince map[string]time.Time // accessed only by ScanAndRecover
+	repo         recoverydomain.Repository
+	machineRepo  machinedomain.Repository
+	agentRepo    agentdomain.Repository
+	heartbeat    *HeartbeatService
+	executor     RecoveryExecutor
 }
 
 type RecoveryConfig struct {
@@ -61,7 +68,7 @@ func NewRecoveryService(repo recoverydomain.Repository, machineRepo machinedomai
 func (s *RecoveryService) config() RecoveryConfig {
 	return RecoveryConfig{
 		ScanInterval:        10 * time.Second,
-		ConfirmWindow:       3 * time.Second,
+		ConfirmWindow:       7 * time.Second,
 		WaitHeartbeat:       20 * time.Second,
 		MinAutoRecoverEvery: 2 * time.Minute,
 		StaleStateAfter:     3 * time.Minute,
@@ -110,7 +117,7 @@ func (s *RecoveryService) LatestSnapshot(ctx context.Context) (map[string]recove
 			item.LastResult = "stale recovery state cleared"
 			if s.heartbeat != nil {
 				hb, ok, heartbeatErr := s.heartbeat.GetByMachineID(ctx, item.MachineID)
-				if heartbeatErr == nil && ok && (hb.CurrentState == hbdomain.StateOnline || hb.CurrentState == hbdomain.StateDegraded) {
+				if heartbeatErr == nil && ok && s.channelReady(item.MachineID) && (hb.CurrentState == hbdomain.StateOnline || hb.CurrentState == hbdomain.StateDegraded) {
 					item.LastSuccessAt = ptrTime(now)
 					item.ConsecutiveFailures = 0
 					item.SuppressedUntil = nil
@@ -164,15 +171,6 @@ func (s *RecoveryService) TriggerManualRecoverByIP(ctx context.Context, ip strin
 	}
 	// 手动操作应立即返回任务号，让 UI 能展示检查、拉起和心跳等待的实时过程。
 	// 执行使用独立上下文，避免浏览器请求结束时取消正在进行的 SSH 恢复。
-	state, _, _ := s.repo.GetLatestState(ctx, task.MachineID)
-	state.MachineID = task.MachineID
-	state.InProgress = true
-	state.LastAttemptAt = ptrTime(time.Now())
-	state.LastTaskID = task.ID
-	state.LastResult = "manual recovery queued"
-	if err := s.repo.SaveLatestState(ctx, state); err != nil {
-		return RecoveryView{}, err
-	}
 	go func(task recoverydomain.Task) {
 		execCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -192,7 +190,18 @@ func (s *RecoveryService) TriggerManualRecoverByIP(ctx context.Context, ip strin
 	}, nil
 }
 
-func (s *RecoveryService) ExecuteTask(ctx context.Context, task recoverydomain.Task) error {
+func (s *RecoveryService) ExecuteTask(ctx context.Context, task recoverydomain.Task) (resultErr error) {
+	defer func() {
+		if resultErr != nil && task.Status != recoverydomain.StatusSuppressed && task.Status != recoverydomain.StatusSucceeded {
+			clean, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			task.Status = recoverydomain.StatusFailed
+			if task.LastError == "" {
+				task.LastError = resultErr.Error()
+			}
+			_ = s.repo.UpdateTask(clean, task)
+		}
+	}()
 	cfg := s.config()
 	lockUntil := time.Now().Add(2 * time.Minute)
 	locked, err := s.repo.TryAcquireLock(ctx, task.MachineID, lockUntil)
@@ -228,13 +237,21 @@ func (s *RecoveryService) ExecuteTask(ctx context.Context, task recoverydomain.T
 
 	task.Status = recoverydomain.StatusConfirming
 	_ = s.repo.UpdateTask(ctx, task)
-	time.Sleep(cfg.ConfirmWindow)
-	if hb, ok, _ := s.heartbeat.GetByMachineID(ctx, task.MachineID); ok {
+	confirmedAfter := time.Now().UTC()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(cfg.ConfirmWindow):
+	}
+	if hb, ok, _ := s.heartbeat.GetByMachineID(ctx, task.MachineID); ok && !hb.LastHeartbeatAt.Before(confirmedAfter) && s.channelReady(task.MachineID) {
 		if hb.CurrentState == hbdomain.StateOnline || hb.CurrentState == hbdomain.StateDegraded {
 			task.Status = recoverydomain.StatusSucceeded
 			task.LastError = ""
 			task.LastSSHOutput = "already recovered during confirmation window"
-			_ = s.repo.UpdateTask(ctx, task)
+			if err := s.repo.UpdateTask(ctx, task); err != nil {
+				task.Status = recoverydomain.StatusFailed
+				return err
+			}
 			return s.repo.SaveLatestState(ctx, recoverydomain.LatestState{
 				MachineID:     task.MachineID,
 				InProgress:    false,
@@ -258,11 +275,30 @@ func (s *RecoveryService) ExecuteTask(ctx context.Context, task recoverydomain.T
 	task.Status = recoverydomain.StatusExecuting
 	_ = s.repo.UpdateTask(ctx, task)
 	inspectOut, err := s.executor.Inspect(ctx, endpoint, auth)
+	if err != nil && runtime.GOOS == "darwin" && strings.Contains(err.Error(), "no route to host") {
+		err = fmt.Errorf("Manager 无法通过 SSH 连接 %s，请检查路由及 macOS 本地网络权限：%w", machine.IP, err)
+	}
+	if err == nil && s.Routes != nil {
+		addr := s.Routes.Address(machine.IP)
+		agent, exists, lookupErr := s.agentRepo.GetByMachineID(ctx, machine.ID)
+		repair, canRepair := s.executor.(interface {
+			RepairManagerAddresses(context.Context, machinedomain.Endpoint, machinedomain.SSHAuth, string, string, string, string) error
+		})
+		switch {
+		case lookupErr != nil:
+			err = lookupErr
+		case addr == "":
+			err = fmt.Errorf("没有可供 %s 回连的 gRPC 监听地址", machine.IP)
+		case !exists || !canRepair:
+			err = errors.New("未找到 Agent 安装记录或地址修复器")
+		default:
+			err = repair.RepairManagerAddresses(ctx, endpoint, auth, machine.ID, agent.InstallDir, addr, s.httpPort)
+		}
+	}
 	if err != nil {
 		task.Status = recoverydomain.StatusFailed
 		task.LastError = err.Error()
 		task.LastSSHOutput = inspectOut
-		_ = s.repo.UpdateTask(ctx, task)
 		return s.markFailed(ctx, task)
 	}
 
@@ -285,7 +321,6 @@ func (s *RecoveryService) ExecuteTask(ctx context.Context, task recoverydomain.T
 		task.Status = recoverydomain.StatusFailed
 		task.LastError = err.Error()
 		task.LastSSHOutput = execOut
-		_ = s.repo.UpdateTask(ctx, task)
 		return s.markFailed(ctx, task)
 	}
 
@@ -297,19 +332,21 @@ func (s *RecoveryService) ExecuteTask(ctx context.Context, task recoverydomain.T
 
 	waitCtx, cancel := context.WithTimeout(ctx, cfg.WaitHeartbeat)
 	defer cancel()
-	if err := s.heartbeat.WaitForFreshHeartbeat(waitCtx, task.MachineID, startedAt, cfg.WaitHeartbeat); err != nil {
+	if err := s.waitForAgent(waitCtx, task.MachineID, startedAt); err != nil {
 		task.Status = recoverydomain.StatusFailed
 		task.LastError = err.Error()
 		if diagnostics, _ := s.executor.Inspect(ctx, endpoint, auth); diagnostics != "" {
 			task.LastSSHOutput = diagnostics
 		}
-		_ = s.repo.UpdateTask(ctx, task)
 		return s.markFailed(ctx, task)
 	}
 
 	task.Status = recoverydomain.StatusSucceeded
 	task.LastError = ""
-	_ = s.repo.UpdateTask(ctx, task)
+	if err := s.repo.UpdateTask(ctx, task); err != nil {
+		task.Status = recoverydomain.StatusFailed
+		return err
+	}
 	return s.repo.SaveLatestState(ctx, recoverydomain.LatestState{
 		MachineID:           task.MachineID,
 		InProgress:          false,
@@ -335,7 +372,7 @@ func (s *RecoveryService) markFailed(ctx context.Context, task recoverydomain.Ta
 		until := time.Now().Add(cfg.SuppressFor)
 		state.SuppressedUntil = &until
 	}
-	return s.repo.SaveLatestState(ctx, state)
+	return errors.Join(errors.New(task.LastError), s.repo.SaveLatestState(ctx, state))
 }
 
 func (s *RecoveryService) TickInterval() time.Duration {
@@ -358,7 +395,39 @@ func (s *RecoveryService) ScanAndRecover(ctx context.Context) error {
 		if err != nil || !ok {
 			continue
 		}
-		if hb.CurrentState != hbdomain.StateOffline {
+		online := hb.CurrentState == hbdomain.StateOnline || hb.CurrentState == hbdomain.StateDegraded
+		missingChannel := online && !s.channelReady(machine.ID)
+		if missingChannel {
+			// Allow normal WebSocket reconnection after a Manager restart.
+			if s.missingSince == nil {
+				s.missingSince = make(map[string]time.Time)
+			}
+			if s.missingSince[machine.ID].IsZero() {
+				s.missingSince[machine.ID] = time.Now()
+			}
+			if time.Since(s.missingSince[machine.ID]) < time.Minute {
+				continue
+			}
+		} else {
+			delete(s.missingSince, machine.ID)
+		}
+		if online && !missingChannel {
+			state, found, err := s.repo.GetLatestState(ctx, machine.ID)
+			if err != nil {
+				return err
+			}
+			if found && !state.InProgress && (state.ConsecutiveFailures > 0 || state.SuppressedUntil != nil) && !hb.LastHeartbeatAt.IsZero() && (state.LastAttemptAt == nil || hb.LastHeartbeatAt.After(*state.LastAttemptAt)) {
+				state.LastSuccessAt = ptrTime(hb.LastHeartbeatAt)
+				state.ConsecutiveFailures = 0
+				state.SuppressedUntil = nil
+				state.LastResult = "heartbeat restored"
+				if err := s.repo.SaveLatestState(ctx, state); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if !missingChannel && hb.CurrentState != hbdomain.StateOffline {
 			continue
 		}
 		state, found, err := s.repo.GetLatestState(ctx, machine.ID)
@@ -366,7 +435,7 @@ func (s *RecoveryService) ScanAndRecover(ctx context.Context) error {
 			return err
 		}
 		if found {
-			if state.InProgress {
+			if state.InProgress && !recoveryStateExpired(state, time.Now(), s.config().StaleStateAfter) {
 				continue
 			}
 			if state.SuppressedUntil != nil && state.SuppressedUntil.After(time.Now()) {
@@ -388,6 +457,9 @@ func (s *RecoveryService) ScanAndRecover(ctx context.Context) error {
 			MaxAttempts: s.config().SuppressAfterFails,
 			Reason:      "agent heartbeat offline, auto recovery requested",
 		}
+		if missingChannel {
+			task.Reason = "心跳在线，任务通道已断开超过 1 分钟"
+		}
 		if agent, ok, _ := s.agentRepo.GetByMachineID(ctx, machine.ID); ok {
 			task.AgentID = agent.ID
 		}
@@ -403,3 +475,31 @@ func (s *RecoveryService) ScanAndRecover(ctx context.Context) error {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+func (s *RecoveryService) channelReady(id string) bool {
+	if s.tasks == nil {
+		return true
+	}
+	ready, _ := s.tasks.MachineAgentReady(id)
+	return ready
+}
+func (s *RecoveryService) waitForAgent(ctx context.Context, id string, started time.Time) error {
+	if err := s.heartbeat.WaitForFreshHeartbeat(ctx, id, started, 0); err != nil {
+		return fmt.Errorf("未收到新的 Agent 心跳，请检查 manager_grpc_addr：%w", err)
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if s.channelReady(id) {
+			hb, ok, err := s.heartbeat.GetByMachineID(ctx, id)
+			if err == nil && ok && !hb.LastHeartbeatAt.Before(started) && (hb.CurrentState == hbdomain.StateOnline || hb.CurrentState == hbdomain.StateDegraded) {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("已收到心跳，但未同时确认在线状态与任务通道，请检查 manager_http_addr 和 WebSocket 端口")
+		case <-ticker.C:
+		}
+	}
+}

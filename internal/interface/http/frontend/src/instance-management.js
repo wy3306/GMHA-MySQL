@@ -168,7 +168,7 @@ export default {
     const lifecycleDialog = ref({ open: false, item: null, action: 'restart', riskAcknowledged: false, primaryAcknowledged: false, deepDataCheck: true, confirmation: '' })
     const upgrade = ref({ instance: '', version: '', architecture: '', force: false, risk_acknowledged: false })
     const upgradePrecheck = ref({ status: 'idle', taskID: '', report: '', checker: '', checkedAt: '' })
-    const mysqlUsers = ref([]), usersLoaded = ref(false), userKeyword = ref(''), userPage = ref(1), userPageSize = 8
+    const usersReadOnly = ref(false), mysqlUsers = ref([]), usersLoaded = ref(false), userKeyword = ref(''), userPage = ref(1), userPageSize = 8
     const userDialog = ref({ open: false, mode: 'create', username: '', host: '%', password: '', privileges: [] })
     const deleteUserDialog = ref({ open: false, user: null, confirmation: '' })
     const clusterName = computed(() => value(props.cluster, 'Name', 'name'))
@@ -666,11 +666,11 @@ export default {
     })
     const primaryInstance = computed(() => {
       const nodes = props.topology.nodes || []
-      const primaries = nodes.filter(node => ['m', 'm/s', 'master', 'primary'].includes(lower(node.role)))
+      const primaries = nodes.filter(node => ['m', 'm/s', 'master', 'primary', 'mgr_primary'].includes(lower(node.role)))
       return clusterInstances.value.find(item => primaries.some(node =>
-        (node.machine_id && node.machine_id === value(item, 'MachineID', 'machine_id')) ||
+        (node.machine_id && node.machine_id === value(item, 'MachineID', 'machine_id') && (!node.port || Number(node.port) === Number(value(item, 'Port', 'port')))) ||
         (node.ip === value(item, 'MachineIP', 'machine_ip') && Number(node.port) === Number(value(item, 'Port', 'port')))
-      )) || clusterInstances.value.find(item => /(^m$|m\/s|master|primary|主)/i.test(String(roleFor(item)))) || clusterInstances.value[0] || null
+      )) || clusterInstances.value.find(item => /(^m$|m\/s|master|primary|主)/i.test(String(roleFor(item)))) || (clusterInstances.value.length === 1 && roleFor(clusterInstances.value[0]) === '独立实例' ? clusterInstances.value[0] : null)
     })
     const mysqlUserPrivilegeOptions = computed(() => privilegesForMySQLVersion(value(primaryInstance.value, 'Version', 'version') || value(primaryInstance.value, 'PackageName', 'package_name')))
     const filteredMySQLUsers = computed(() => {
@@ -682,11 +682,13 @@ export default {
     watch(userKeyword, () => { userPage.value = 1 })
     watch(userPageCount, count => { if (userPage.value > count) userPage.value = count })
     const dispatchUserAction = async (action, target = {}, privileges = [], password = '') => {
+      if (action !== 'list' && usersReadOnly.value) throw new Error('该节点处于只读状态')
       if (!primaryInstance.value) throw new Error('未识别到当前集群的 MySQL 主节点')
-      const created = await request('/tasks/mysql-users', { method: 'POST', body: JSON.stringify({
+      const created = await request(action === 'list' ? '/tasks/mysql-users?mode=interactive' : '/tasks/mysql-users', { method: 'POST', body: JSON.stringify({
         machine: value(primaryInstance.value, 'MachineIP', 'machine_ip'), port: Number(value(primaryInstance.value, 'Port', 'port')), action,
         target_username: target.username || '', target_host: target.host || '', target_password: password, privileges
       }) })
+      if (action === 'list' && Array.isArray(created.users)) return created
       const taskID = value(created.task, 'ID', 'id')
       if (!taskID) throw new Error('用户管理任务创建失败')
       const detail = await waitTask(taskID)
@@ -694,8 +696,11 @@ export default {
       return detail
     }
     const loadMySQLUsersData = async () => {
+      const endpoint = primaryUserEndpoint.value
       const detail = await dispatchUserAction('list')
-      const rows = []
+      if (endpoint !== primaryUserEndpoint.value) throw new Error('主节点已切换，请刷新用户列表')
+      usersReadOnly.value = !!detail.read_only
+      const rows = detail.users || []
       for (const event of detail.events || []) {
         for (const line of String(value(event, 'Content', 'content') || '').split('\n')) {
           if (!line.startsWith('GMHA_MYSQL_USER\t')) continue
@@ -713,6 +718,7 @@ export default {
     })
     const openCreateUser = () => { userDialog.value = { open: true, mode: 'create', username: '', host: '%', password: '', privileges: ['SELECT'] } }
     const openUserPrivileges = user => {
+      if (usersReadOnly.value || busy.value) return
       if (user.management) { notice.value = '当前 MHA 管理账号权限由安装策略维护，不能在此处削弱'; return }
       userDialog.value = { open: true, mode: 'permissions', username: user.username, host: user.host, password: '', privileges: [...user.privileges] }
     }
@@ -757,7 +763,14 @@ export default {
     })
     const primaryUserEndpoint = computed(() => primaryInstance.value ? `${value(primaryInstance.value, 'MachineIP', 'machine_ip')}:${value(primaryInstance.value, 'Port', 'port')}` : '')
     watch([view, primaryUserEndpoint], ([nextView, endpoint], previous = []) => {
-      if (endpoint !== previous[1]) usersLoaded.value = false
+      if (endpoint !== previous[1]) {
+        usersReadOnly.value = false
+        usersLoaded.value = false
+        mysqlUsers.value = []
+        userPage.value = 1
+        closeUserDialog()
+        deleteUserDialog.value.open = false
+      }
       if (nextView === 'users' && endpoint && !usersLoaded.value && !busy.value) refreshMySQLUsers()
     }, { immediate: true })
     const selectedUpgradeInstance = computed(() => {
@@ -840,7 +853,7 @@ export default {
       refreshTimer = setInterval(() => { if (!busy.value) refreshInstances(false) }, 5000)
     })
     onUnmounted(() => { clearInterval(refreshTimer); clearInstallRootPasswords(); userDialog.value.password = '' })
-    return { view, busy, error, notice, clusterName, clusterInstances, failures, instancesRefreshing, instancesUpdatedAt, refreshInstances, instanceKeyword, instanceStatus, instancePage, instancePageSize, instancePageCount, filteredInstances, pagedInstances, expandedInstance, instanceKey, instanceHealthCode, instanceHealthLabel, toggleInstanceDetails, lifecycleDialog, lifecycleEndpoint, lifecycleConfirmation, lifecycleIsPrimary, lifecycleCanSubmit, openLifecycle, submitLifecycle, selectedMachines, selectedTopologyMachines, targetConfigs, install, showInstallRootPassword, targetRootPasswordVisibility, targetBaseConfig, isTargetRootPasswordVisible, toggleTargetRootPassword, toggleIndependentBaseConfig, vipInterfaceOptions, vipInterfaceLoading, vipInterfaceError, vipInterfaceLabel, scanVIPInterfaces, directoryFields, installStages, mysqlPrivilegeOptions, mysqlInstallPrivilegeOptions, mysqlUserPrivilegeOptions, presetAccounts, presetAccountsDirty, markPresetAccountsDirty, saveAccountPresets, selectedTargetIssues, collectConfig, paramKeyword, paramCategory, paramCategories, parameterGroups, filteredParams, liveParameters, parametersCollected, collectedParameterCount, parameterAuth, parameterTask, selectedParameterInstance, parameterChanges, parameterApplyScope, parameterRestartDialog, parameterDynamicCount, parameterRestartCount, stagedDynamicCount, stagedRestartCount, hasStagedServerID, collectParameters, exportParameters, stageParameter, isParameterChanged, removeParameterChange, applyParameterChanges, confirmParameterRestart, mysqlUsers, usersLoaded, userKeyword, userPage, userPageCount, pagedMySQLUsers, userDialog, deleteUserDialog, primaryInstance, filteredMySQLUsers, refreshMySQLUsers, openCreateUser, openUserPrivileges, closeUserDialog, saveMySQLUser, toggleMySQLUserLock, requestDeleteUser, confirmDeleteUser, upgrade, upgradePrecheck, upgradeCanStart, upgradePreview, upgradeRoute, upgradeArchitectures, upgradeVersions, upgradeInstanceChanged, upgradeArchitectureChanged, upgradeStages, runUpgradePrecheck, startUpgrade, compatiblePackages, architecturesFor, versionsFor, targetArchitectureChanged, ensureTarget, parameterGroupsFor, addCustomAccount, removeCustomAccount, isCustomAccount, createInstallTasks, uninstall, forget, loadParams, saveParams, roleFor, emit, value, summary }
+    return { view, busy, error, notice, usersReadOnly, clusterName, clusterInstances, failures, instancesRefreshing, instancesUpdatedAt, refreshInstances, instanceKeyword, instanceStatus, instancePage, instancePageSize, instancePageCount, filteredInstances, pagedInstances, expandedInstance, instanceKey, instanceHealthCode, instanceHealthLabel, toggleInstanceDetails, lifecycleDialog, lifecycleEndpoint, lifecycleConfirmation, lifecycleIsPrimary, lifecycleCanSubmit, openLifecycle, submitLifecycle, selectedMachines, selectedTopologyMachines, targetConfigs, install, showInstallRootPassword, targetRootPasswordVisibility, targetBaseConfig, isTargetRootPasswordVisible, toggleTargetRootPassword, toggleIndependentBaseConfig, vipInterfaceOptions, vipInterfaceLoading, vipInterfaceError, vipInterfaceLabel, scanVIPInterfaces, directoryFields, installStages, mysqlPrivilegeOptions, mysqlInstallPrivilegeOptions, mysqlUserPrivilegeOptions, presetAccounts, presetAccountsDirty, markPresetAccountsDirty, saveAccountPresets, selectedTargetIssues, collectConfig, paramKeyword, paramCategory, paramCategories, parameterGroups, filteredParams, liveParameters, parametersCollected, collectedParameterCount, parameterAuth, parameterTask, selectedParameterInstance, parameterChanges, parameterApplyScope, parameterRestartDialog, parameterDynamicCount, parameterRestartCount, stagedDynamicCount, stagedRestartCount, hasStagedServerID, collectParameters, exportParameters, stageParameter, isParameterChanged, removeParameterChange, applyParameterChanges, confirmParameterRestart, mysqlUsers, usersLoaded, userKeyword, userPage, userPageCount, pagedMySQLUsers, userDialog, deleteUserDialog, primaryInstance, filteredMySQLUsers, refreshMySQLUsers, openCreateUser, openUserPrivileges, closeUserDialog, saveMySQLUser, toggleMySQLUserLock, requestDeleteUser, confirmDeleteUser, upgrade, upgradePrecheck, upgradeCanStart, upgradePreview, upgradeRoute, upgradeArchitectures, upgradeVersions, upgradeInstanceChanged, upgradeArchitectureChanged, upgradeStages, runUpgradePrecheck, startUpgrade, compatiblePackages, architecturesFor, versionsFor, targetArchitectureChanged, ensureTarget, parameterGroupsFor, addCustomAccount, removeCustomAccount, isCustomAccount, createInstallTasks, uninstall, forget, loadParams, saveParams, roleFor, emit, value, summary }
   },
   template: `
     <section class="instance-management-page">
@@ -938,8 +951,8 @@ export default {
         </aside>
       </main>
       <main v-else-if="view==='users'" class="mysql-user-page">
-        <section class="user-hero"><div><p>MYSQL ACCESS CONTROL</p><h3>用户管理</h3><span>进入页面后自动读取主节点用户；查询和变更都不会发送到从节点。</span></div><div class="user-hero-node"><small>当前主节点</small><b>{{ primaryInstance ? value(primaryInstance,'MachineName','machine_name') || value(primaryInstance,'MachineIP','machine_ip') : '未识别' }}</b><code v-if="primaryInstance">{{ value(primaryInstance,'MachineIP','machine_ip') }}:{{ value(primaryInstance,'Port','port') }}</code><em>{{ usersLoaded ? mysqlUsers.length+' 个用户已同步' : busy ? '正在同步用户' : '等待主节点就绪' }}</em><button class="text-button user-hero-refresh" :disabled="busy || !primaryInstance" @click="refreshMySQLUsers">{{ busy ? '同步中…' : '刷新' }}</button></div></section>
-        <section class="instance-panel user-catalog"><div class="panel-head user-catalog-head"><div><h3>主节点用户与权限</h3><p>每页最多显示 8 个用户；点击用户名可编辑权限，Host 列表示允许访问的来源地址。</p></div><button class="primary" :disabled="busy || !usersLoaded" @click="openCreateUser">＋ 新增用户</button></div><div class="user-toolbar"><label><span>⌕</span><input v-model.trim="userKeyword" placeholder="搜索用户名、Host 或权限"></label><span>{{ filteredMySQLUsers.length }} / {{ mysqlUsers.length }} 个用户</span></div><div class="user-table-wrap"><table class="user-table"><thead><tr><th>用户</th><th>允许访问来源（Host）</th><th>登录状态</th><th>拥有的全局权限</th><th>操作</th></tr></thead><tbody><tr v-for="user in pagedMySQLUsers" :key="user.username+'@'+user.host"><td class="user-name-cell" :class="{protected:user.management}" tabindex="0" @click="openUserPrivileges(user)" @keyup.enter="openUserPrivileges(user)"><span class="user-avatar">{{ (user.username || '?').slice(0,1).toUpperCase() }}</span><span><b>{{ user.username }}</b><small>{{ user.management ? '当前 MHA 管理账号' : '点击编辑权限' }}</small></span></td><td><code>{{ user.host }}</code></td><td><div class="user-lock-control"><span :class="['user-state',user.locked?'locked':'active']"><i></i>{{ user.locked ? '已锁定' : '允许登录' }}</span><button class="text-button" :disabled="busy || user.management" @click="toggleMySQLUserLock(user)">{{ user.locked ? '解除锁定' : '锁定账号' }}</button></div></td><td><div class="user-privileges"><span v-for="privilege in user.privileges.slice(0,6)" :key="privilege">{{ privilege }}</span><em v-if="user.privileges.length>6">+{{ user.privileges.length-6 }}</em><small v-if="!user.privileges.length">暂未授予全局权限</small></div></td><td><button class="text-button" :disabled="user.management" @click="openUserPrivileges(user)">编辑权限</button><button class="danger-link" :disabled="user.management" @click="requestDeleteUser(user)">删除用户</button></td></tr><tr v-if="usersLoaded&&!filteredMySQLUsers.length"><td colspan="5" class="empty">没有找到符合条件的 MySQL 用户。</td></tr></tbody></table><div v-if="!usersLoaded" class="user-empty"><span>⌾</span><b>{{ busy ? '正在读取主节点用户' : '等待主节点连接' }}</b><p>页面将自动同步主节点用户，无需输入数据库管理员账号或密码。</p></div></div><footer v-if="usersLoaded&&filteredMySQLUsers.length" class="instance-pager user-pager"><span>第 {{ userPage }} / {{ userPageCount }} 页</span><div><button class="secondary" :disabled="userPage<=1" @click="userPage--">上一页</button><button class="secondary" :disabled="userPage>=userPageCount" @click="userPage++">下一页</button></div></footer></section>
+        <section class="user-hero"><div><p>MYSQL ACCESS CONTROL</p><h3>用户管理</h3><span>进入页面后自动读取主节点用户；查询和变更都不会发送到从节点。</span></div><div class="user-hero-node"><small>{{ usersReadOnly ? '配置主节点 · 只读' : '当前主节点' }}</small><b>{{ primaryInstance ? value(primaryInstance,'MachineName','machine_name') || value(primaryInstance,'MachineIP','machine_ip') : '未识别' }}</b><code v-if="primaryInstance">{{ value(primaryInstance,'MachineIP','machine_ip') }}:{{ value(primaryInstance,'Port','port') }}</code><em>{{ usersLoaded ? mysqlUsers.length+' 个用户已同步' : busy ? '正在同步用户' : '等待主节点就绪' }}</em><button class="text-button user-hero-refresh" :disabled="busy || !primaryInstance" @click="refreshMySQLUsers">{{ busy ? '同步中…' : '刷新' }}</button></div></section>
+        <section class="instance-panel user-catalog"><div class="panel-head user-catalog-head"><div><h3>主节点用户与权限</h3><p v-if="usersReadOnly" role="status">配置主节点当前只读，以下为该节点的用户快照。请在集群恢复可写后刷新。</p><p v-else>每页最多显示 8 个用户；点击用户名可编辑权限，Host 列表示允许访问的来源地址。</p></div><button class="primary" :disabled="busy || usersReadOnly || !usersLoaded" @click="openCreateUser">＋ 新增用户</button></div><div class="user-toolbar"><label><span>⌕</span><input v-model.trim="userKeyword" placeholder="搜索用户名、Host 或权限"></label><span>{{ filteredMySQLUsers.length }} / {{ mysqlUsers.length }} 个用户</span></div><div class="user-table-wrap"><table class="user-table"><thead><tr><th>用户</th><th>允许访问来源（Host）</th><th>登录状态</th><th>拥有的全局权限</th><th>操作</th></tr></thead><tbody><tr v-for="user in pagedMySQLUsers" :key="user.username+'@'+user.host"><td class="user-name-cell" :class="{protected:user.management}" tabindex="0" @click="openUserPrivileges(user)" @keyup.enter="openUserPrivileges(user)"><span class="user-avatar">{{ (user.username || '?').slice(0,1).toUpperCase() }}</span><span><b>{{ user.username }}</b><small>{{ user.management ? '当前 MHA 管理账号' : usersReadOnly ? '只读' : '点击编辑权限' }}</small></span></td><td><code>{{ user.host }}</code></td><td><div class="user-lock-control"><span :class="['user-state',user.locked?'locked':'active']"><i></i>{{ user.locked ? '已锁定' : '允许登录' }}</span><button class="text-button" :disabled="busy || usersReadOnly || user.management" @click="toggleMySQLUserLock(user)">{{ user.locked ? '解除锁定' : '锁定账号' }}</button></div></td><td><div class="user-privileges"><span v-for="privilege in user.privileges.slice(0,6)" :key="privilege">{{ privilege }}</span><em v-if="user.privileges.length>6">+{{ user.privileges.length-6 }}</em><small v-if="!user.privileges.length">暂未授予全局权限</small></div></td><td><button class="text-button" :disabled="busy || usersReadOnly || user.management" @click="openUserPrivileges(user)">编辑权限</button><button class="danger-link" :disabled="busy || usersReadOnly || user.management" @click="requestDeleteUser(user)">删除用户</button></td></tr><tr v-if="usersLoaded&&!filteredMySQLUsers.length"><td colspan="5" class="empty">没有找到符合条件的 MySQL 用户。</td></tr></tbody></table><div v-if="!usersLoaded" class="user-empty"><span>⌾</span><b>{{ busy ? '正在读取主节点用户' : '等待主节点连接' }}</b><p>页面将自动同步主节点用户，无需输入数据库管理员账号或密码。</p></div></div><footer v-if="usersLoaded&&filteredMySQLUsers.length" class="instance-pager user-pager"><span>第 {{ userPage }} / {{ userPageCount }} 页</span><div><button class="secondary" :disabled="userPage<=1" @click="userPage--">上一页</button><button class="secondary" :disabled="userPage>=userPageCount" @click="userPage++">下一页</button></div></footer></section>
       </main>
       <main v-else-if="view==='accounts'" class="preset-account-page">
         <section class="instance-panel mysql-preset-panel instance-preset-panel">

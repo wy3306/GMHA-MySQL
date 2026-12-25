@@ -14,8 +14,8 @@ import (
 )
 
 func TestRelatedTaskIDsRecognizesEveryParentTaskPrefix(t *testing.T) {
-	got := relatedTaskIDs([]byte(`{"parent":{"Task":{"ID":"batch-task-1"}},"bootstrap":{"task_id":"cluster-bootstrap-2"},"run_id":"arch-run-3","task_ids":["task-4"],"router_cleanup_tasks":["task-5"],"upgrade_task_id":"cluster-upgrade-6"}`))
-	want := []string{"arch-run-3", "batch-task-1", "cluster-bootstrap-2", "cluster-upgrade-6", "task-4", "task-5"}
+	got := relatedTaskIDs([]byte(`{"id":"recovery-7","parent":{"Task":{"ID":"batch-task-1"}},"bootstrap":{"task_id":"cluster-bootstrap-2"},"run_id":"arch-run-3","task_ids":["task-4"],"router_cleanup_tasks":["task-5"],"upgrade_task_id":"cluster-upgrade-6"}`))
+	want := []string{"arch-run-3", "batch-task-1", "cluster-bootstrap-2", "cluster-upgrade-6", "recovery-7", "task-4", "task-5"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("relatedTaskIDs() = %v, want %v", got, want)
 	}
@@ -225,5 +225,16 @@ func TestShouldTrackPlatformOperationCoverage(t *testing.T) {
 				t.Fatalf("shouldTrackPlatformOperation(%q, %q) = %v, want %v", tt.method, tt.path, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAgentListenerRejectsConsoleAndWrongIdentity(t *testing.T) {
+	for _, path := range []string{"/", "/api/v1/ai", "/ws/agent/tasks?machine_id=other&agent_id=a", "/ws/agent/tasks?machine_id=m&agent_id=b"} {
+		if agentPeerAllowed(httptest.NewRequest("GET", path, nil), "a", "m") {
+			t.Fatal(path)
+		}
+	}
+	if !agentPeerAllowed(httptest.NewRequest("GET", "/ws/agent/tasks?machine_id=m&agent_id=a", nil), "a", "m") {
+		t.Fatal("expected registered agent")
 	}
 }

@@ -34,12 +34,14 @@ const heartbeatHistoryCleanupInterval = 2 * time.Hour
 // 管理 Agent 状态转换（INIT→ONLINE→SUSPECT→DEGRADED→OFFLINE）、
 // 协调循环检查超时、同步操作状态到 Agent/Machine 实体、管理动态采集配置。
 type HeartbeatService struct {
-	repo          hbdomain.Repository
-	cfg           HeartbeatConfig
-	agents        agentStatusUpdater
-	machines      machineStatusUpdater
-	mysql         mysqlStatusUpdater
-	alertObserver interface {
+	compactHistory bool
+	repo           hbdomain.Repository
+	cfg            HeartbeatConfig
+	agents         agentStatusUpdater
+	machines       machineStatusUpdater
+	mysql          mysqlStatusUpdater
+	tasks          *TaskService
+	alertObserver  interface {
 		ObserveHeartbeat(context.Context, hbdomain.HeartbeatPayload)
 	}
 	alertTopology      alertTopologyReader
@@ -394,33 +396,53 @@ func (s *HeartbeatService) ProcessHeartbeat(ctx context.Context, req *hbgrpc.Hea
 	if err := s.repo.UpsertLatestStatus(ctx, next); err != nil {
 		return nil, err
 	}
+	abnormal := heartbeatIsAbnormal(next)
+	incidentChanged := s.compactHistory && heartbeatFault(current) != heartbeatFault(next)
 	if writer, ok := s.repo.(hbdomain.MetricSnapshotWriter); ok {
 		metrics := s.dashboardMetricSnapshot(next.AgentID, next.Metrics, now)
+		if s.compactHistory && abnormal {
+			if incidentChanged || changed {
+				metrics = dashboardMetrics(next.Metrics)
+			} else {
+				metrics = nil
+			}
+		}
 		if len(metrics) > 0 {
 			if err := writer.AppendMetricSnapshot(ctx, hbdomain.MetricSnapshot{
 				AgentID: next.AgentID, MachineID: next.MachineID, ClusterID: next.ClusterID,
-				Abnormal: heartbeatIsAbnormal(next), Metrics: metrics, CollectedAt: now,
+				Abnormal: abnormal, Metrics: metrics, CollectedAt: now,
 			}); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if writer, ok := s.repo.(hbdomain.MetricSampleWriter); ok {
-		if samples := normalizePerformanceSamples(next, next.Metrics, now); len(samples) > 0 {
+		metrics := next.Metrics
+		if s.compactHistory && abnormal && !incidentChanged && !changed {
+			metrics = selectMetrics(metrics, true)
+		}
+		if samples := normalizePerformanceSamples(next, metrics, now); len(samples) > 0 {
 			if err := writer.AppendMetricSamples(ctx, samples); err != nil {
 				return nil, err
 			}
 		}
 	}
 	s.syncOperationalState(ctx, next)
-	if changed {
-		_ = s.repo.AppendEvent(ctx, buildEvent(current, next, reason, payload, now))
+	if changed || incidentChanged {
+		event := buildEvent(current, next, reason, payload, now)
+		if !changed {
+			event.EventType = "health_change"
+			event.Reason = "heartbeat checks or collection health changed"
+		}
+		if err := s.repo.AppendEvent(ctx, event); err != nil {
+			return nil, err
+		}
 	}
 	s.mu.RLock()
 	observer := s.alertObserver
 	s.mu.RUnlock()
 	if observer != nil {
-		observer.ObserveHeartbeat(ctx, withAlertHealthMetrics(payload, 1))
+		observer.ObserveHeartbeat(ctx, s.channelMetrics(withAlertHealthMetrics(payload, 1)))
 	}
 
 	cfg := s.GetDynamicCollectConfig()
@@ -460,6 +482,10 @@ func (s *HeartbeatService) dashboardMetricSnapshot(agentID string, metrics []dyn
 	}
 	s.metricSnapshotAt[agentID] = now
 	s.mu.Unlock()
+	return dashboardMetrics(metrics)
+}
+
+func dashboardMetrics(metrics []dynamicdomain.MetricResult) []dynamicdomain.MetricResult {
 	wanted := map[string]bool{
 		"mysql_qps": true, "mysql_tps": true, "cpu_usage_percent": true,
 		"io_status": true, "mysql_data_disk_usage": true, "network_throughput": true,
@@ -877,6 +903,18 @@ func (s *HeartbeatService) filterUnregisteredMySQLMetrics(ctx context.Context, p
 	return payload
 }
 
+// Sample independently of Agent-reported health. Offline hosts already have a heartbeat alarm.
+func (s *HeartbeatService) channelMetrics(p hbdomain.HeartbeatPayload) hbdomain.HeartbeatPayload {
+	if s.tasks != nil {
+		value := float64(0)
+		if ok, _ := s.tasks.MachineAgentReady(p.MachineID); ok {
+			value = 1
+		}
+		p.Metrics = append(p.Metrics, dynamicdomain.MetricResult{Name: "agent_task_channel_alive", Category: "agent", Success: true, ValueType: dynamicdomain.ValueTypeFloat, Value: value, CollectedAt: time.Now().UTC(), Labels: map[string]string{"metric_scope": "agent_health"}})
+	}
+	return p
+}
+
 func withAlertHealthMetrics(payload hbdomain.HeartbeatPayload, heartbeatAlive float64) hbdomain.HeartbeatPayload {
 	now := time.Now().UTC()
 	healthValue := float64(0)
@@ -1081,7 +1119,38 @@ func tagMetricScope(items []dynamicdomain.MetricResult, scope string) []dynamicd
 	return out
 }
 
+func selectMetrics(metrics []dynamicdomain.MetricResult, success bool) []dynamicdomain.MetricResult {
+	var out []dynamicdomain.MetricResult
+	for _, m := range metrics {
+		if m.Success == success {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// Exclude timestamps and sampled values so a persistent fault only opens one incident.
+func heartbeatFault(v hbdomain.LatestStatus) string {
+	if !heartbeatIsAbnormal(v) {
+		return ""
+	}
+	parts := []string{string(v.OverallHealth), v.LastErrorSummary}
+	for _, c := range v.Checks {
+		if c.Status != hbdomain.CheckOK {
+			parts = append(parts, c.Name, string(c.Status), c.Detail)
+		}
+	}
+	for _, m := range v.Metrics {
+		if !m.Success {
+			parts = append(parts, m.Name, fmt.Sprint(m.Labels), m.Error)
+		}
+	}
+	b, _ := json.Marshal(parts)
+	return string(b)
+}
+
 func buildEvent(prev, next hbdomain.LatestStatus, reason string, payload hbdomain.HeartbeatPayload, now time.Time) hbdomain.StateEvent {
+	payload.Metrics = selectMetrics(payload.Metrics, false)
 	data, _ := json.Marshal(payload)
 	return hbdomain.StateEvent{
 		ID:           fmt.Sprintf("%s-%d", payload.AgentID, now.UnixNano()),

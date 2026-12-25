@@ -392,3 +392,12 @@
 .ai-hero-actions .secondary{min-height:40px;padding:0 15px;border-color:#d7dce6;background:#fff;color:#4d5a70;box-shadow:none}
 .ai-hero-actions .secondary:hover{border-color:#b9b1ee;background:#f9f8ff;color:#5d50c4}
 .ai-hero-actions .primary{min-height:40px;padding:0 17px}
+
+.ai-investigation{font-size:12px;color:#64748b;line-height:1.6;min-width:0;white-space:normal}
+.ai-investigation summary{cursor:pointer;color:#455bb5;user-select:none}
+.ai-investigation summary:hover{text-decoration:underline}
+.ai-investigation ol{margin:6px 0 0;padding:4px 12px;background:#f7f9fc;border:1px solid #e3e8f1;border-radius:8px}
+.ai-investigation li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 16px;padding:6px 0;overflow-wrap:anywhere}
+.ai-investigation li+li{border-top:1px solid #e3e8f1}
+.ai-investigation li span:last-child{font-variant-numeric:tabular-nums;color:#13735e}
+.ai-investigation li span.warning{color:#995500}

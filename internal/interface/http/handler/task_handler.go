@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +28,8 @@ const mysqlDefaultsFilePlaceholder = "__GMHA_MYSQL_DEFAULTS_FILE__"
 
 // TaskHandler 是任务管理 HTTP API 的请求处理器。
 type TaskHandler struct {
+	HA      *app.HAService
+	MySQL   *app.MySQLService
 	service *app.TaskService
 }
 
@@ -49,14 +53,10 @@ func (h *TaskHandler) HandleTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Query().Get("stats") == "true" {
-			stats := map[string]int{}
-			for _, status := range []string{"all", "running", "success", "failed", "skipped"} {
-				result, err := h.service.ListTaskPage(r.Context(), app.TaskListQuery{Limit: 1, Statuses: taskStatusFilter(status)})
-				if err != nil {
-					writeError(w, http.StatusInternalServerError, err)
-					return
-				}
-				stats[status] = result.Total
+			stats, err := h.service.TaskStats(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err)
+				return
 			}
 			writeJSON(w, http.StatusOK, stats)
 			return
@@ -69,6 +69,9 @@ func (h *TaskHandler) HandleTasks(w http.ResponseWriter, r *http.Request) {
 			}
 			if pageSize <= 0 {
 				pageSize = 50
+			}
+			if pageSize > 200 {
+				pageSize = 200
 			}
 			result, err := h.service.ListTaskPage(r.Context(), app.TaskListQuery{
 				Offset: (page - 1) * pageSize, Limit: pageSize, Keyword: r.URL.Query().Get("keyword"),
@@ -119,6 +122,10 @@ func (h *TaskHandler) HandleTasks(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, errors.New("invalid delete tasks request"))
 			return
 		}
+		if req.AllFiltered && req.Status != "" && req.Status != "all" && len(taskStatusFilter(req.Status)) == 0 {
+			writeError(w, http.StatusBadRequest, errors.New("无效的任务状态筛选"))
+			return
+		}
 		result, err := h.service.DeleteTasks(r.Context(), app.DeleteTasksRequest{
 			TaskIDs: req.TaskIDs, All: req.All, AllFiltered: req.AllFiltered,
 			Query: app.TaskListQuery{Keyword: req.Keyword, Statuses: taskStatusFilter(req.Status), Types: taskTypeFilter(req.Type)},
@@ -155,6 +162,10 @@ func (h *TaskHandler) HandleTaskControl(w http.ResponseWriter, r *http.Request) 
 
 func taskStatusFilter(value string) []taskdomain.Status {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "pending":
+		return []taskdomain.Status{taskdomain.StatusPending}
+	case "executing":
+		return []taskdomain.Status{taskdomain.StatusSent, taskdomain.StatusRunning}
 	case "running":
 		return []taskdomain.Status{taskdomain.StatusPending, taskdomain.StatusSent, taskdomain.StatusRunning}
 	case "success":
@@ -191,6 +202,7 @@ type createCollectMachineInfoRequest struct {
 type clusterAutomationRequest struct {
 	Clusters        []string `json:"clusters"`
 	TargetMachineID string   `json:"target_machine_id"`
+	AllInstances    bool     `json:"all_instances"`
 	Operation       string   `json:"operation"`
 	Script          string   `json:"script"`
 	Port            int      `json:"port"`
@@ -554,13 +566,36 @@ func (h *TaskHandler) HandleClusterAutomation(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	// Resolve each registered port server-side. Hosts without MySQL do not
+	// belong in an all-instance inspection.
+	var ports []int
+	if req.AllInstances {
+		targets, listErr := h.service.ListClusterMySQLTargets(r.Context(), req.Clusters[0])
+		if listErr != nil {
+			writeError(w, http.StatusBadRequest, listErr)
+			return
+		}
+		if len(targets) == 0 || len(targets) > 1000 {
+			writeError(w, http.StatusBadRequest, errors.New("集群巡检需要 1 至 1000 个已登记实例"))
+			return
+		}
+		machines = machines[:0]
+		for _, target := range targets {
+			machines = append(machines, target.Machine)
+			ports = append(ports, target.Instance.Port)
+		}
+	}
 	parent, err := h.service.CreateBatchTrackingTask(r.Context(), "cluster_automation", "集群批量操作", strings.Join(req.Clusters, ", "))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	result := clusterAutomationResponse{Operation: req.Operation, ParentTaskID: parent.Task.ID, Items: make([]clusterAutomationItem, 0, len(machines))}
-	for _, machine := range machines {
+	for index, machine := range machines {
+		req := req
+		if req.AllInstances {
+			req.Port = ports[index]
+		}
 		item := clusterAutomationItem{Cluster: machine.Cluster, MachineID: machine.ID, Machine: machine.Name, IP: machine.IP}
 		var detail app.TaskDetail
 		if req.Operation == "collect_machine" {
@@ -865,6 +900,12 @@ func validateClusterAutomationRequest(req clusterAutomationRequest) error {
 	}
 	if req.Operation == "shell" && (len(req.Script) > 256*1024 || strings.ContainsRune(req.Script, '\x00')) {
 		return errors.New("shell script must be at most 256 KiB and contain no NUL bytes")
+	}
+	if req.AllInstances {
+		if len(clusterNames) != 1 || req.Port != 0 || strings.TrimSpace(req.TargetMachineID) != "" || (req.Operation != "database_inspection" && req.Operation != "database_deep_inspection") {
+			return errors.New("全部实例仅支持单个集群的标准或深度巡检，不能同时指定机器或端口")
+		}
+		return nil
 	}
 	if req.Operation == "collect_mysql" || req.Operation == "mysql_user" || req.Operation == "mysql_parameter" || req.Operation == "database_inspection" || req.Operation == "database_deep_inspection" {
 		if req.Port <= 0 || req.Port > 65535 {
@@ -1687,6 +1728,36 @@ func (h *TaskHandler) HandleMySQLUsers(w http.ResponseWriter, r *http.Request) {
 	if err := validateMySQLUserPrivilegesForVersion(req.Privileges, version); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	if req.Action == "list" && r.URL.Query().Get("mode") == "interactive" && h.MySQL != nil {
+		configuredPrimary := false
+		if h.HA != nil && machine.Cluster != "" {
+			if intent, ok, e := h.HA.GetTopologyIntent(r.Context(), machine.Cluster); e == nil && ok && intent.PrimaryMachineID == machine.ID && intent.Architecture == "mgr_router" {
+				for _, node := range intent.Nodes {
+					if node.MachineID == machine.ID && node.Port == req.Port {
+						configuredPrimary = true
+						break
+					}
+				}
+			}
+		}
+		users, readOnly, readErr := readPrimaryUsers(r.Context(), h.MySQL, machine.IP, req.Port, configuredPrimary)
+		if readErr == nil {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, map[string]any{"users": users, "read_only": readOnly})
+			return
+		}
+		if errors.Is(readErr, errReadOnlyUsers) {
+			writeError(w, http.StatusConflict, readErr)
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		if ready, _ := h.service.MachineAgentReady(machine.ID); !ready {
+			writeError(w, http.StatusBadGateway, errors.New("主库直连读取失败，Agent 任务通道未连接。请检查 MHA 账号权限及 Manager 的任务监听地址"))
+			return
+		}
 	}
 	command, err := mysqlUserTaskCommand(instance.BaseDir, req)
 	if err != nil {
@@ -2635,6 +2706,21 @@ func (h *TaskHandler) HandleAgentWS() http.Handler {
 		capabilities := splitCapabilities(conn.Request().URL.Query().Get("capabilities"))
 		machineID := strings.TrimSpace(conn.Request().URL.Query().Get("machine_id"))
 		client := &wsTaskClient{conn: conn}
+		probe := slices.Contains(capabilities, taskdomain.CapabilityTaskPing)
+		if probe {
+			conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			if err := client.Send(taskdomain.DispatchEnvelope{Kind: "agent_ping"}); err != nil {
+				return
+			}
+			var hello taskdomain.ReportEnvelope
+			if err := websocket.JSON.Receive(conn, &hello); err != nil || hello.Kind != "agent_pong" || hello.AgentID != agentID || hello.MachineID != machineID {
+				log.Printf("Agent %s WebSocket 任务通道握手失败: %v", machineID, err)
+				return
+			}
+			stop := make(chan struct{})
+			defer close(stop)
+			go client.probe(stop)
+		}
 		h.service.RegisterAgentForMachineWithCapabilities(agentID, machineID, client, capabilities)
 		defer h.service.UnregisterAgent(agentID, client)
 		defer conn.Close()
@@ -2642,10 +2728,22 @@ func (h *TaskHandler) HandleAgentWS() http.Handler {
 		for {
 			var report taskdomain.ReportEnvelope
 			if err := websocket.JSON.Receive(conn, &report); err != nil {
+				log.Printf("Agent %s WebSocket 任务通道断开，等待重连: %v", machineID, err)
 				return
 			}
-			if strings.TrimSpace(report.AgentID) == "" {
-				report.AgentID = agentID
+			if report.AgentID != "" && report.AgentID != agentID || machineID != "" && report.MachineID != "" && report.MachineID != machineID {
+				return
+			}
+			if probe && report.Kind == "agent_pong" {
+				conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+				continue
+			}
+			report.AgentID = agentID
+			if machineID != "" {
+				report.MachineID = machineID
+			}
+			if h.service.AcceptDiagnostic(client, report) {
+				continue
 			}
 			_ = h.service.HandleReport(conn.Request().Context(), report)
 		}
@@ -2678,5 +2776,22 @@ type wsTaskClient struct {
 func (c *wsTaskClient) Send(msg taskdomain.DispatchEnvelope) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
 	return websocket.JSON.Send(c.conn, msg)
+}
+
+func (c *wsTaskClient) probe(stop <-chan struct{}) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if err := c.Send(taskdomain.DispatchEnvelope{Kind: "agent_ping"}); err != nil {
+				c.conn.Close()
+				return
+			}
+		}
+	}
 }

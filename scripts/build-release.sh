@@ -32,7 +32,7 @@ mkdir -p "$PACKAGE/bin" "$PACKAGE/data" "$PACKAGE/logs" "$PACKAGE/scripts" "$PAC
   "$PACKAGE/software/gmha-manager" "$PACKAGE/software/gmha-agent"
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X gmha/internal/buildinfo.Version=$EMBED_VERSION" -o "$PACKAGE/gmha" ./cmd/gmha
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$PACKAGE/gmha-web" ./cmd/gmha-web
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X gmha/internal/buildinfo.Version=$EMBED_VERSION" -o "$PACKAGE/gmha-web" ./cmd/gmha-web
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X gmha/internal/buildinfo.Version=$EMBED_VERSION" -o "$PACKAGE/bin/agentd-linux-amd64" ./cmd/agent
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X gmha/internal/buildinfo.Version=$EMBED_VERSION" -o "$PACKAGE/bin/agentd-linux-arm64" ./cmd/agent
 cp "$PACKAGE/bin/agentd-linux-amd64" "$PACKAGE/bin/agentd"
